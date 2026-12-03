@@ -11,8 +11,6 @@ const ALLOWED_ORIGINS = [
   ...(process.env.CLIENT_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean),
 ];
 
-const BOT_DELAY_MIN_MS = 900;
-const BOT_DELAY_MAX_MS = 1800;
 const DISCONNECTED_TURN_MS = 5000; // Auto-act quickly for players who left
 const ABANDONED_GAME_MS = 10 * 60 * 1000; // Delete games with no humans connected
 
@@ -166,7 +164,7 @@ function scheduleTurn(game) {
 
   let delay;
   if (current.isBot) {
-    delay = BOT_DELAY_MIN_MS + Math.floor(Math.random() * (BOT_DELAY_MAX_MS - BOT_DELAY_MIN_MS));
+    delay = current.thinkTime(game.trick);
   } else if (!current.connected) {
     delay = DISCONNECTED_TURN_MS;
     game.turnDeadline = Date.now() + delay;

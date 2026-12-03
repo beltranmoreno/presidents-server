@@ -285,6 +285,9 @@ test("controller: bots cannot fill every seat; duplicate names get a suffix", ()
 // Play many full rounds with bots only, using every rule combination, and check
 // the game always finishes and no cards are lost or duplicated.
 test("simulated bot games always finish cleanly", () => {
+  // Keep the hard bot's look-ahead light here; this test is about correctness.
+  const saved = { ...BotPlayer.SEARCH };
+  Object.assign(BotPlayer.SEARCH, { samples: 3 });
   const difficulties = ["easy", "medium", "hard"];
   let rounds = 0;
   for (let players = 2; players <= 8; players++) {
@@ -319,4 +322,39 @@ test("simulated bot games always finish cleanly", () => {
     }
   }
   assert.ok(rounds > 300);
+  Object.assign(BotPlayer.SEARCH, saved);
+});
+
+// Put a bot in seat 0 of a fixed deal.
+function withBot(hands, difficulty, options) {
+  const ctx = setup(hands, options);
+  const bot = new BotPlayer("p0", "Bot", difficulty);
+  bot.hand = ctx.a.hand;
+  ctx.game.players[0] = bot;
+  return { ...ctx, bot };
+}
+
+test("hard bot cashes an unbeatable card before going out with its last one", () => {
+  // The 2 of Hearts clears and wins the lead back; then the 5 goes out.
+  const { t, bot } = withBot([[["5"], ["2", "Hearts"]], filler(4), filler(4, "Queen")], "hard");
+  const move = bot.makeMove(t);
+  assert.equal(move.action, "play");
+  assert.deepEqual(move.cards.map((c) => `${c.rank}|${c.suit}`), ["2|Hearts"]);
+});
+
+test("hard bot leads a pair against an opponent holding one card", () => {
+  const { t, bot } = withBot(
+    [[["4"], ["4", "Spades"], ["9"], ["Jack"]], [["Ace", "Hearts"]], filler(4, "Queen")],
+    "hard",
+    { twoOfHeartsClears: false }
+  );
+  const move = bot.makeMove(t);
+  assert.equal(move.action, "play");
+  assert.equal(move.cards.length, 2);
+});
+
+test("bots take longer to think when they have choices", () => {
+  const { t, bot } = withBot([[["5"], ["7"], ["9"], ["Jack"]], filler(4)], "hard");
+  const many = bot.thinkTime(t);
+  assert.ok(many >= 1000 && many < 2400, `got ${many}`);
 });
