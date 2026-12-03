@@ -358,3 +358,16 @@ test("bots take longer to think when they have choices", () => {
   const many = bot.thinkTime(t);
   assert.ok(many >= 1000 && many < 2400, `got ${many}`);
 });
+
+test("after the round ends, the final play and leftover cards stay visible", () => {
+  const { game, t, a } = setup([[["5"]], [["King"], ["Ace"]]]);
+  t.playCards(a, [C("5")]);
+  assert.equal(game.phase, "round_over");
+  const state = game.stateFor("p0");
+  assert.deepEqual(state.lastPlayedCards, [{ rank: "5", suit: "Clubs" }]);
+  assert.equal(state.lastPlayedBy.id, "p0");
+  assert.deepEqual(state.revealedHands, [
+    { id: "p1", cards: [{ rank: "King", suit: "Clubs" }, { rank: "Ace", suit: "Clubs" }] },
+  ]);
+  assert.equal(state.currentPlayerId, null);
+});

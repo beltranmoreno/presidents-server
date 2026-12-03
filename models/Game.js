@@ -205,6 +205,8 @@ class Game {
   stateFor(viewerId) {
     const trick = this.trick;
     const playing = this.phase === "playing" && trick;
+    // After the round ends the table stays visible: keep the final play on it.
+    const showTable = (this.phase === "playing" || this.phase === "round_over") && trick;
     const current = playing ? trick.getCurrentPlayer() : null;
     const viewer = this.getPlayer(viewerId);
     const finishedById = Object.fromEntries(
@@ -232,9 +234,9 @@ class Game {
       isLeading: playing ? trick.isLeading() : false,
       cardsToPlay: playing ? trick.cardsToPlay : null,
       lastPlayedCards:
-        playing && trick.lastPlayedCards ? trick.lastPlayedCards.map(cardJSON) : [],
+        showTable && trick.lastPlayedCards ? trick.lastPlayedCards.map(cardJSON) : [],
       lastPlayedBy:
-        playing && trick.lastPlayedPlayer
+        showTable && trick.lastPlayedPlayer
           ? { id: trick.lastPlayedPlayer.id, name: trick.lastPlayedPlayer.name }
           : null,
       finishedPlayers: this.finishedPlayers,
@@ -249,6 +251,13 @@ class Game {
         const e = this.exchanges.find((x) => x.to.id === viewerId && x.returned === null);
         return e ? { count: e.count, to: e.from } : null;
       })(),
+      // Once the round is over, the cards left in the last player's hand are shown.
+      revealedHands:
+        this.phase === "round_over"
+          ? this.players
+              .filter((p) => p.hand.length > 0)
+              .map((p) => ({ id: p.id, cards: p.hand.map(cardJSON) }))
+          : [],
       leaderboard: this.leaderboard,
       playAgainVotes: [...this.playAgainVotes],
       turnDeadline: this.turnDeadline,
