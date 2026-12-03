@@ -47,5 +47,6 @@ don't need the game code.
 - `models/Trick.js`: turn engine for a round (plays, passes, skips, 2♥, trick wins).
 - `models/Game.js`: dealing, leader, card exchange, titles, per-player state.
 - `models/BotPlayer.js`: bot move selection (easy / medium / hard).
+- `models/botSearch.js`: look-ahead for hard bots (simulates the rest of the round against random guesses of the hidden cards).
 - `controllers/gameController.js`: game store and input validation.
 - `server.js`: sockets, turn timer, bot scheduling, cleanup of abandoned games.
