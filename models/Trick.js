@@ -1,271 +1,260 @@
 // models/Trick.js
+// Turn engine for one round (hand) of Presidents. A round is made of several
+// tricks; this class tracks the trick currently on the table and whose turn it is.
+// Seats are indices into game.players (clockwise order).
+const { rankValue, isTwoOfHearts } = require("./rules");
+
 class Trick {
-  constructor(players, game) {
-    this.players = players; // All players in the game
+  constructor(game, leaderSeat) {
     this.game = game;
-    this.activePlayers = [...players]; // Players still in the game
-    this.currentPlayerIndex = 0;
-    this.playedCards = []; // Array of arrays (sets of cards)
-    this.passCount = 0;
-    this.lastPlayedCards = null; // Last valid played cards
-    this.lastPlayedPlayer = null; // New property to track the last player who played
-    this.cardsToPlay = null; // Number of cards to play in the current trick
-    this.skippedPlayers = [];
+    this.players = game.players;
+    this.active = new Set(
+      this.players.filter((p) => p.hand.length > 0).map((p) => p.id)
+    );
+    this.currentSeat = leaderSeat;
+    this.playedCards = []; // History for this round: [{ playerId, cards }]
+    this.trickNumber = 1;
+    this.resetTrickState();
+  }
+
+  resetTrickState() {
+    this.lastPlayedCards = null;
+    this.lastPlayedPlayer = null;
+    this.lastPlayedSeat = null;
+    this.cardsToPlay = null;
+    // Players who passed and may not play again this trick (re-entry disabled).
+    this.passedOut = new Set();
+    // Players who passed or were skipped since the last play.
+    this.respondedSinceLastPlay = new Set();
+  }
+
+  get options() {
+    return this.game.options;
+  }
+
+  get activePlayers() {
+    return this.players.filter((p) => this.active.has(p.id));
+  }
+
+  isActive(player) {
+    return !!player && this.active.has(player.id);
+  }
+
+  isLeading() {
+    return this.lastPlayedCards === null;
   }
 
   getCurrentPlayer() {
-    return this.activePlayers[this.currentPlayerIndex];
+    return this.currentSeat === null ? null : this.players[this.currentSeat];
   }
 
-  advanceTurn() {
-    if (this.activePlayers.length === 0) {
-      // No active players left
-      return;
+  seatOf(player) {
+    return this.players.findIndex((p) => p.id === player.id);
+  }
+
+  // Next seat clockwise (after fromSeat) whose player still has cards.
+  nextActiveSeat(fromSeat) {
+    const n = this.players.length;
+    for (let k = 1; k <= n; k++) {
+      const s = (fromSeat + k) % n;
+      if (this.isActive(this.players[s])) return s;
+    }
+    return null;
+  }
+
+  // Next seat clockwise that may act in the current trick.
+  nextEligibleSeat(fromSeat) {
+    const n = this.players.length;
+    for (let k = 1; k <= n; k++) {
+      const s = (fromSeat + k) % n;
+      const p = this.players[s];
+      if (this.isActive(p) && !this.passedOut.has(p.id)) return s;
+    }
+    return null;
+  }
+
+  // The trick is won once every other active player has passed or been skipped
+  // since the last play.
+  isTrickOver() {
+    if (this.isLeading()) return false;
+    return this.activePlayers
+      .filter((p) => p !== this.lastPlayedPlayer)
+      .every(
+        (p) => this.respondedSinceLastPlay.has(p.id) || this.passedOut.has(p.id)
+      );
+  }
+
+  // Close the trick. The last player to play leads the next one; if they have
+  // gone out, the next active player clockwise from them leads.
+  endTrick() {
+    const winner = this.lastPlayedPlayer;
+    const leaderSeat = this.isActive(winner)
+      ? this.lastPlayedSeat
+      : this.nextActiveSeat(this.lastPlayedSeat);
+    this.resetTrickState();
+    this.trickNumber += 1;
+    this.currentSeat = leaderSeat;
+    return { winner, leader: this.players[leaderSeat] };
+  }
+
+  validateMove(player, cards) {
+    if (!Array.isArray(cards) || cards.length === 0) {
+      return { valid: false, message: "Select at least one card to play." };
+    }
+    if (cards.length > 4) {
+      return { valid: false, message: "You can play at most four cards." };
     }
 
-    do {
-      this.currentPlayerIndex =
-        (this.currentPlayerIndex + 1) % this.activePlayers.length;
-      const currentPlayer = this.activePlayers[this.currentPlayerIndex];
+    const keys = new Set(cards.map((c) => `${c.rank}|${c.suit}`));
+    if (keys.size !== cards.length) {
+      return { valid: false, message: "You selected the same card twice." };
+    }
+    if (!cards.every((c) => player.hasCard(c))) {
+      return { valid: false, message: "You don't have those cards." };
+    }
 
-      // Remove player from skipped list if their turn has been skipped
-      if (this.skippedPlayers.includes(currentPlayer.id)) {
-        this.skippedPlayers = this.skippedPlayers.filter(
-          (id) => id !== currentPlayer.id
-        );
-        // Skip this player's turn and continue to next player
-      } else {
-        // Found the next active player (human or bot)
-        break;
+    // 2 of Hearts played alone beats anything and clears the trick.
+    if (
+      this.options.twoOfHeartsClears &&
+      cards.length === 1 &&
+      isTwoOfHearts(cards[0])
+    ) {
+      return { valid: true, clears: true };
+    }
+
+    const rank = cards[0].rank;
+    if (!cards.every((c) => c.rank === rank)) {
+      return { valid: false, message: "All cards played must have the same rank." };
+    }
+
+    if (this.isLeading()) return { valid: true };
+
+    if (cards.length !== this.cardsToPlay) {
+      return {
+        valid: false,
+        message: `You must play ${this.cardsToPlay} card${this.cardsToPlay > 1 ? "s" : ""}.`,
+      };
+    }
+
+    const lastValue = rankValue(this.lastPlayedCards[0].rank);
+    const value = rankValue(rank);
+    if (this.options.matchSkips) {
+      if (value < lastValue) {
+        return { valid: false, message: "You must play the same or a higher rank." };
       }
-    } while (true);
+      return { valid: true, matches: value === lastValue };
+    }
+    if (value <= lastValue) {
+      return { valid: false, message: "You must play a higher rank." };
+    }
+    return { valid: true };
   }
 
-  playCard(player, indices) {
+  playCards(player, cards) {
     if (player !== this.getCurrentPlayer()) {
       return { action: "error", message: "It's not your turn." };
     }
 
-    // Prevent player from playing two consecutive moves
-    if (this.lastPlayedPlayer === player && this.lastPlayedCards !== null) {
-      return {
-        action: "error",
-        message: "You cannot play two consecutive turns.",
-      };
-    }
+    const check = this.validateMove(player, cards);
+    if (!check.valid) return { action: "error", message: check.message };
 
-    // Get the selected cards
-    const selectedCards = indices.map((index) => player.hand[index]);
+    // Normalise to the player's own card objects.
+    const played = cards.map((c) =>
+      player.hand.find((h) => h.rank === c.rank && h.suit === c.suit)
+    );
+    const seat = this.currentSeat;
+    const wasLeading = this.isLeading();
 
-    // Validate the move
-    const isValid = this.validateMove(selectedCards);
+    player.removeCards(played);
+    this.playedCards.push({ playerId: player.id, cards: played });
 
-    if (!isValid.valid) {
-      return { action: "error", message: isValid.message };
-    }
-
-    // Set cardsToPlay if this is the first play of the trick
-    if (!this.lastPlayedCards || this.lastPlayedCards.length === 0) {
-      this.cardsToPlay = selectedCards.length;
-    }
-
-    // Remove selected cards from the player's hand
-    selectedCards.forEach((card) => {
-      const cardIndex = player.hand.findIndex(
-        (c) => c.rank === card.rank && c.suit === card.suit
-      );
-      if (cardIndex !== -1) {
-        player.hand.splice(cardIndex, 1);
-      }
-    });
-
-    this.playedCards.push(selectedCards);
-    this.passCount = 0;
-
-    // Initialize variables for skipped and finished players
-    let skippedPlayer = null;
-    let finishedPlayer = null;
-
-    // Check if the player has finished
-    if (player.hand.length === 0) {
-      finishedPlayer = this.game.handlePlayerFinished(player);
-      // Since the current player has finished, we do not call advanceTurn or skipNextPlayer
-    } else {
-      // Check for skipping the next player
-      if (this.shouldSkipNextPlayer(selectedCards)) {
-        skippedPlayer = this.skipNextPlayer();
-      } else {
-        this.advanceTurn();
-      }
-    }
-
-    // Update lastPlayedCards and lastPlayedPlayer
-    this.lastPlayedCards = selectedCards;
+    this.lastPlayedCards = played;
     this.lastPlayedPlayer = player;
+    this.lastPlayedSeat = seat;
+    if (wasLeading) this.cardsToPlay = played.length;
+    this.respondedSinceLastPlay = new Set();
 
-    // Check if only one player remains (the loser)
-    if (this.activePlayers.length === 1) {
-      const lastPlayer = this.activePlayers[0];
-      const lastFinishedPlayer = this.game.handlePlayerFinished(lastPlayer);
-      this.game.handleGameEnd();
-      return { action: "game_end", finishedPlayer, lastFinishedPlayer };
+    const result = {
+      action: "next",
+      played,
+      skippedPlayer: null,
+      finishedPlayers: [],
+      trickWinner: null,
+      cleared: !!check.clears,
+    };
+
+    if (player.hand.length === 0) {
+      result.finishedPlayers.push(this.finish(player));
+      if (this.active.size <= 1) return this.endRound(result);
     }
 
-    // Check if the game has ended
-    if (this.activePlayers.length === 0) {
-      this.game.handleGameEnd();
-      return { action: "game_end", finishedPlayer };
+    if (check.clears) {
+      const { winner } = this.endTrick();
+      result.trickWinner = winner;
+      return result;
     }
 
-    // Return the action and any skipped or finished player information
-    return { action: "next", skippedPlayer, finishedPlayer };
-  }
-
-  removeActivePlayer(player) {
-    // Find the index of the player in activePlayers
-    const playerIndex = this.activePlayers.findIndex((p) => p.id === player.id);
-
-    // Remove the player from activePlayers
-    this.activePlayers.splice(playerIndex, 1);
-
-    // Adjust currentPlayerIndex if necessary
-    if (playerIndex < this.currentPlayerIndex) {
-      // Decrement currentPlayerIndex since a player before the current player was removed
-      this.currentPlayerIndex -= 1;
-    } else if (playerIndex === this.currentPlayerIndex) {
-      // The current player has finished
-      // No need to adjust currentPlayerIndex; it now points to the next player
-      if (this.currentPlayerIndex >= this.activePlayers.length) {
-        // Wrap around if necessary
-        this.currentPlayerIndex = 0;
+    let fromSeat = seat;
+    if (check.matches) {
+      const skippedSeat = this.nextEligibleSeat(seat);
+      const skipped = skippedSeat === null ? null : this.players[skippedSeat];
+      if (skipped && skipped !== player) {
+        this.respondedSinceLastPlay.add(skipped.id);
+        result.skippedPlayer = skipped;
+        fromSeat = skippedSeat;
       }
     }
+
+    if (this.isTrickOver()) {
+      const { winner } = this.endTrick();
+      result.trickWinner = winner;
+    } else {
+      this.currentSeat = this.nextEligibleSeat(fromSeat);
+    }
+    return result;
   }
 
   passTurn(player) {
     if (player !== this.getCurrentPlayer()) {
       return { action: "error", message: "It's not your turn." };
     }
-
-    this.advanceTurn();
-
-    console.log("Passed turn");
-
-    // Check if the next player is the same as the last player who played
-    if (this.getCurrentPlayer() === this.lastPlayedPlayer) {
-      console.log("All other players have passed or been skipped, reset trick");
-      const previousLastPlayer = this.lastPlayedPlayer;
-      this.lastPlayedCards = null; // Reset the last played cards
-      this.cardsToPlay = null; // Reset the number of cards to play
-      this.lastPlayedPlayer = null; // Reset the last played player
-
-      return { action: "trick_reset", player: previousLastPlayer };
+    if (this.isLeading()) {
+      return { action: "error", message: "You're leading this trick, so you must play." };
     }
 
+    this.respondedSinceLastPlay.add(player.id);
+    if (!this.options.allowReentryAfterPass) this.passedOut.add(player.id);
+
+    if (this.isTrickOver()) {
+      const { winner, leader } = this.endTrick();
+      return { action: "trick_won", trickWinner: winner, leader };
+    }
+    this.currentSeat = this.nextEligibleSeat(this.currentSeat);
     return { action: "next" };
   }
 
-  getRankValue(rank) {
-    const rankOrder = [
-      "3",
-      "4",
-      "5",
-      "6",
-      "7",
-      "8",
-      "9",
-      "10",
-      "Jack",
-      "Queen",
-      "King",
-      "Ace",
-      "2",
-    ];
-
-    return rankOrder.indexOf(rank);
+  // What the server does when a player's turn timer runs out.
+  autoMove(player) {
+    if (this.isLeading()) {
+      const lowest = player.hand[0];
+      return this.playCards(player, [lowest]);
+    }
+    return this.passTurn(player);
   }
 
-  shouldSkipNextPlayer(selectedCards) {
-    // If the rank of the selected cards is the same as the last played cards
-    if (!this.lastPlayedCards || this.lastPlayedCards.length === 0) {
-      return false;
-    }
-
-    console.log("Selected cards rank", selectedCards[0].rank);
-    console.log("This last played cards rank", this.lastPlayedCards[0].rank);
-
-    return selectedCards[0].rank === this.lastPlayedCards[0].rank;
+  finish(player) {
+    this.active.delete(player.id);
+    return this.game.recordFinish(player);
   }
 
-  skipNextPlayer() {
-    // Add the next player to the skipped players list
-    const nextPlayerIndex =
-      (this.currentPlayerIndex + 1) % this.activePlayers.length;
-    const nextPlayer = this.activePlayers[nextPlayerIndex];
-
-    this.skippedPlayers.push(nextPlayer.id);
-
-    this.advanceTurn();
-    return nextPlayer;
-  }
-
-  validateMove(selectedCards) {
-    // Rule 1: Player must play at least one card
-    if (selectedCards.length === 0) {
-      console.error("You must select at least one card to play.");
-      return {
-        valid: false,
-        message: "You must select at least one card to play.",
-      };
+  endRound(result) {
+    for (const p of this.activePlayers) {
+      result.finishedPlayers.push(this.finish(p));
     }
-
-    // Rule 2: All cards must have the same rank if playing multiple cards
-    const firstCardRank = selectedCards[0].rank;
-    const allSameRank = selectedCards.every(
-      (card) => card.rank === firstCardRank
-    );
-
-    if (!allSameRank) {
-      console.error("All cards played must have the same rank.");
-
-      return {
-        valid: false,
-        message: "All cards played must have the same rank.",
-      };
-    }
-
-    // Rule 3: If it's the first play of the trick
-    if (!this.lastPlayedCards || this.lastPlayedCards.length === 0) {
-      // First play is always valid (don't mutate state here - that's done in playCard)
-      return { valid: true };
-    } else {
-      // Rule 4: Must play the same number of cards as the previous play
-      if (selectedCards.length !== this.cardsToPlay) {
-        console.error(`You must play ${this.cardsToPlay} card(s).`);
-
-        return {
-          valid: false,
-          message: `You must play ${this.cardsToPlay} card(s).`,
-        };
-      }
-
-      // Rule 5: The played cards must be of higher rank than the last played cards
-      const lastRankValue = this.getRankValue(this.lastPlayedCards[0].rank);
-      console.log("Last rank value", lastRankValue);
-      const currentRankValue = this.getRankValue(selectedCards[0].rank);
-      console.log("Current rank value", currentRankValue);
-
-      if (currentRankValue < lastRankValue) {
-        console.error("You must play a higher rank than the previous play.");
-        return {
-          valid: false,
-          message:
-            "You must play the same or higher rank than the previous play.",
-        };
-      }
-    }
-
-    return { valid: true };
+    this.currentSeat = null;
+    this.game.endRound();
+    result.action = "round_end";
+    return result;
   }
 }
 
