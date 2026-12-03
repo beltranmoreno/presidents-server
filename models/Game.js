@@ -1,191 +1,257 @@
 // models/Game.js
 const Deck = require("./Deck");
-const Player = require("./Player");
 const Trick = require("./Trick");
+const {
+  compareCards,
+  isTwoOfHearts,
+  isThreeOfClubs,
+  sanitizeOptions,
+  titleFor,
+} = require("./rules");
+
+const cardJSON = (c) => ({ rank: c.rank, suit: c.suit });
 
 class Game {
-  constructor() {
-    this.playedCards = [];
-    this.players = [];
-    this.numPlayers = 0;
-    this.titles = [
-      "President",
-      "Vice President",
-      "Neutral",
-      "Vice Scum",
-      "Scum",
-    ];
-    this.numTricks = 0;
-    this.trick = null; // Initialize the trick as null
-    this.playAgainVotes = {}; // Track players who want to play again
-    this.leaderboard = {}; // Track cumulative positions
-    this.finishedPlayers = [];
-  }
-
-  setup(numPlayers) {
+  constructor(code, numPlayers, options) {
+    this.code = code;
     this.numPlayers = numPlayers;
-    this.players = [];
-    this.trick = new Trick(this.players); // Ensure trick is initialized with players
+    this.options = sanitizeOptions(options);
+    this.players = []; // Seat order
+    this.phase = "waiting"; // waiting | exchange | playing | round_over
+    this.round = 0;
+    this.trick = null;
+    this.finishedPlayers = [];
+    this.previousTitles = null; // { playerId: title } from the last round
+    this.exchanges = []; // Card exchanges made at the start of this round
+    this.leaderboard = {}; // { playerId: { name, results: [title] } }
+    this.playAgainVotes = new Set();
+    this.turnDeadline = null; // ms timestamp, set by the server's turn scheduler
   }
 
-  // Ensure this method initializes the trick before accessing its properties
-  startTrick() {
-    if (!this.trick) {
-      this.trick = new Trick(this.players);
-    }
-    return this.trick.play();
-  }
-
-  get_game_state() {
-    const gameState = {
-      type: "game_state",
-      players: this.players.map((player) => player.to_dict()), // Convert players to dicts
-      playedCards: this.trick
-        ? this.trick.playedCards.map((cards) =>
-            cards.map((card) => card.to_dict())
-          )
-        : [], // Safely access playedCards
-      currentPlayer: this.trick ? this.trick.get_current_player().id : null, // Safely access current player
-    };
-    return gameState;
+  get isFull() {
+    return this.players.length >= this.numPlayers;
   }
 
   addPlayer(player) {
-    if (this.players.length < this.numPlayers) {
-      this.players.push(player);
-    }
+    if (this.isFull || this.phase !== "waiting") return false;
+    this.players.push(player);
+    return true;
   }
 
-  start() {
+  getPlayer(id) {
+    return this.players.find((p) => p.id === id) || null;
+  }
+
+  startRound() {
+    for (const p of this.players) p.hand = [];
+
     const deck = new Deck();
     deck.shuffle();
-    let playerIndex = 0;
-
+    // Deal from a random seat so leftover cards don't always go to the same people.
+    let seat = Math.floor(Math.random() * this.players.length);
     while (deck.cards.length) {
-      const card = deck.deal(1)[0];
-      this.players[playerIndex].receiveCard(card);
-      playerIndex = (playerIndex + 1) % this.players.length;
+      this.players[seat].receiveCard(deck.deal(1)[0]);
+      seat = (seat + 1) % this.players.length;
     }
+    this.players.forEach((p) => p.sortHand());
 
-    for (const player of this.players) {
-      player.sortHand();
+    this.round += 1;
+    this.finishedPlayers = [];
+    this.playAgainVotes.clear();
+    this.trick = null;
+    this.exchanges = [];
+
+    if (this.options.cardExchange && this.previousTitles) {
+      this.startExchange();
+      // Bots (and the automatic mode) choose right away.
+      for (const e of this.pendingExchanges()) {
+        const high = this.getPlayer(e.to.id);
+        if (!this.options.chooseExchangeCards || high.isBot) {
+          this.chooseExchangeCards(high, this.lowestCards(high, e.count));
+        }
+      }
+      if (this.pendingExchanges().length > 0) {
+        this.phase = "exchange";
+        return;
+      }
     }
-
-    this.trick = new Trick(this.players, this);
+    this.beginPlay();
   }
 
-  handleGameEnd() {
-    // Assign final titles
-    this.assignFinalTitles();
-
-    // Update leaderboard
-    this.updateLeaderboard();
-
-    // Optionally, reset the trick or set it to null
-    // this.trick = null;
-
-    // Notify players, if needed
+  beginPlay() {
+    this.phase = "playing";
+    this.trick = new Trick(this, this.findLeaderSeat());
   }
 
-  handlePlayerFinished(player) {
-    // Assign a title based on the order of finishing
+  // First round: whoever holds the 3 of Clubs. Later rounds: the Scum.
+  findLeaderSeat() {
+    if (this.previousTitles) {
+      const scumSeat = this.players.findIndex(
+        (p) => this.previousTitles[p.id] === "Scum"
+      );
+      if (scumSeat !== -1) return scumSeat;
+    }
+    const seat = this.players.findIndex((p) => p.hand.some(isThreeOfClubs));
+    return seat === -1 ? 0 : seat;
+  }
+
+  // Strength order for exchange purposes: the 2 of Hearts is the best card when
+  // its special rule is on.
+  cardStrength(card) {
+    const base = compareCards(card, { rank: "3", suit: "Clubs" });
+    return this.options.twoOfHeartsClears && isTwoOfHearts(card) ? 1000 : base;
+  }
+
+  byStrength(player) {
+    return [...player.hand].sort((a, b) => this.cardStrength(a) - this.cardStrength(b));
+  }
+
+  lowestCards(player, count) {
+    return this.byStrength(player).slice(0, count);
+  }
+
+  // Step 1 (always automatic): the Scum gives their 2 best cards to the President,
+  // and with 4+ players the Vice Scum gives their best card to the Vice President.
+  startExchange() {
+    const byTitle = (title) =>
+      this.players.find((p) => this.previousTitles[p.id] === title);
+    const pairs = [["Scum", "President", 2]];
+    if (this.players.length >= 4) pairs.push(["Vice Scum", "Vice President", 1]);
+
+    for (const [lowTitle, highTitle, count] of pairs) {
+      const low = byTitle(lowTitle);
+      const high = byTitle(highTitle);
+      if (!low || !high || low === high) continue;
+
+      const best = this.byStrength(low).slice(-count);
+      low.removeCards(best);
+      best.forEach((c) => high.receiveCard(c));
+      high.sortHand();
+
+      this.exchanges.push({
+        from: { id: low.id, name: low.name, title: lowTitle },
+        to: { id: high.id, name: high.name, title: highTitle },
+        count,
+        given: best.map(cardJSON), // low -> high
+        returned: null, // high -> low, filled in by chooseExchangeCards
+      });
+    }
+  }
+
+  pendingExchanges() {
+    return this.exchanges.filter((e) => e.returned === null);
+  }
+
+  // Step 2: the President / Vice President gives cards back (chosen or automatic).
+  chooseExchangeCards(player, cards) {
+    const ex = this.exchanges.find((e) => e.to.id === player.id && e.returned === null);
+    if (!ex) return { success: false, error: "You have no cards to give right now." };
+    if (!Array.isArray(cards) || cards.length !== ex.count) {
+      return { success: false, error: `Choose exactly ${ex.count} card${ex.count > 1 ? "s" : ""} to give.` };
+    }
+    const keys = new Set(cards.map((c) => `${c.rank}|${c.suit}`));
+    if (keys.size !== cards.length || !cards.every((c) => player.hasCard(c))) {
+      return { success: false, error: "You don't have those cards." };
+    }
+
+    const given = cards.map((c) =>
+      player.hand.find((h) => h.rank === c.rank && h.suit === c.suit)
+    );
+    const low = this.getPlayer(ex.from.id);
+    player.removeCards(given);
+    given.forEach((c) => low.receiveCard(c));
+    low.sortHand();
+    ex.returned = given.map(cardJSON);
+
+    const done = this.pendingExchanges().length === 0;
+    if (done && this.phase === "exchange") this.beginPlay();
+    return { success: true, done };
+  }
+
+  // Turn timer ran out during the exchange: give the lowest cards for anyone still choosing.
+  autoCompleteExchange() {
+    for (const e of this.pendingExchanges()) {
+      const high = this.getPlayer(e.to.id);
+      this.chooseExchangeCards(high, this.lowestCards(high, e.count));
+    }
+  }
+
+  recordFinish(player) {
     const position = this.finishedPlayers.length + 1;
-    let title = "";
-
-    switch (position) {
-      case 1:
-        title = "President";
-        break;
-      case 2:
-        title = "Vice President";
-        break;
-      default:
-        title = ""; // Assign other titles later
-        break;
-    }
-
-    const finishedPlayer = {
+    const entry = {
       id: player.id,
       name: player.name,
-      title,
       position,
+      title: titleFor(position, this.players.length),
     };
+    this.finishedPlayers.push(entry);
+    return entry;
+  }
 
-    this.finishedPlayers.push(finishedPlayer);
-
-    // Remove player from activePlayers in Trick
-    this.trick.removeActivePlayer(player);
-
-    // Check if game has ended
-    if (this.trick.activePlayers.length === 0) {
-      this.handleGameEnd();
+  endRound() {
+    this.phase = "round_over";
+    this.turnDeadline = null;
+    this.previousTitles = {};
+    for (const f of this.finishedPlayers) {
+      this.previousTitles[f.id] = f.title;
+      if (!this.leaderboard[f.id]) {
+        this.leaderboard[f.id] = { name: f.name, results: [] };
+      }
+      this.leaderboard[f.id].results.push(f.title);
     }
-
-    return finishedPlayer;
   }
 
-  assignFinalTitles() {
-    const totalPlayers = this.players.length;
-    const positionsAssigned = this.finishedPlayers.length;
+  // State as seen by one player: only their own hand is included.
+  stateFor(viewerId) {
+    const trick = this.trick;
+    const playing = this.phase === "playing" && trick;
+    const current = playing ? trick.getCurrentPlayer() : null;
+    const viewer = this.getPlayer(viewerId);
+    const finishedById = Object.fromEntries(
+      this.finishedPlayers.map((f) => [f.id, f])
+    );
 
-    // Assign titles to the last players
-    this.finishedPlayers.forEach((player, index) => {
-      if (index === positionsAssigned - 2) {
-        player.title = "Vice Scum";
-      } else if (index === positionsAssigned - 1) {
-        player.title = "Scum";
-      } else if (!player.title) {
-        player.title = "Neutral";
-      }
-    });
-  }
-
-  updateLeaderboard() {
-    this.finishedPlayers.forEach((player) => {
-      if (!this.leaderboard[player.id]) {
-        this.leaderboard[player.id] = {
-          name: player.name,
-          positions: [],
-        };
-      }
-      this.leaderboard[player.id].positions.push(player.title);
-    });
-  }
-
-  resetGame() {
-    // Reset game-specific properties while keeping players and leaderboard
-    this.trick = null;
-    this.playAgainVotes = {};
-    this.finishedPlayers = [];
-  }
-
-  toJSON() {
     return {
-      players: this.players.map((player) => player.toJSON()),
-      lastPlayedCards:
-        this.trick && this.trick.lastPlayedCards
-          ? this.trick.lastPlayedCards.map((card) => ({
-              rank: card.rank,
-              suit: card.suit,
-            }))
-          : [],
-      currentPlayer:
-        this.trick && this.trick.getCurrentPlayer()
-          ? this.trick.getCurrentPlayer()
-          : null,
-      gameStarted: this.trick !== null,
+      gameCode: this.code,
+      phase: this.phase,
+      gameStarted: this.phase !== "waiting",
+      round: this.round,
+      options: this.options,
       numPlayersConnected: this.players.length,
       numPlayersExpected: this.numPlayers,
-      playedCards: this.trick
-        ? this.trick.playedCards
-            .flat()
-            .map((card) => ({ rank: card.rank, suit: card.suit }))
-        : [],
-      activePlayers:
-        this.trick && this.trick.activePlayers
-          ? this.trick.activePlayers.map((player) => player.toJSON())
-          : [],
+      myPlayerId: viewer ? viewer.id : null,
+      myHand: viewer ? viewer.hand.map(cardJSON) : [],
+      players: this.players.map((p) => ({
+        ...p.toPublicJSON(),
+        passed: playing ? trick.passedOut.has(p.id) : false,
+        finished: finishedById[p.id] || null,
+        previousTitle: this.previousTitles ? this.previousTitles[p.id] || null : null,
+      })),
+      currentPlayerId: current ? current.id : null,
+      currentPlayer: current ? { id: current.id, name: current.name } : null,
+      isLeading: playing ? trick.isLeading() : false,
+      cardsToPlay: playing ? trick.cardsToPlay : null,
+      lastPlayedCards:
+        playing && trick.lastPlayedCards ? trick.lastPlayedCards.map(cardJSON) : [],
+      lastPlayedBy:
+        playing && trick.lastPlayedPlayer
+          ? { id: trick.lastPlayedPlayer.id, name: trick.lastPlayedPlayer.name }
+          : null,
       finishedPlayers: this.finishedPlayers,
+      // Only the two players involved see which cards changed hands.
+      exchanges: this.exchanges.map((e) =>
+        e.from.id === viewerId || e.to.id === viewerId
+          ? e
+          : { ...e, given: e.count, returned: e.returned ? e.count : null }
+      ),
+      // Cards this viewer still has to choose to give away, if any.
+      pendingExchange: (() => {
+        const e = this.exchanges.find((x) => x.to.id === viewerId && x.returned === null);
+        return e ? { count: e.count, to: e.from } : null;
+      })(),
+      leaderboard: this.leaderboard,
+      playAgainVotes: [...this.playAgainVotes],
+      turnDeadline: this.turnDeadline,
     };
   }
 }

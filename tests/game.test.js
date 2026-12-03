@@ -1,0 +1,322 @@
+// Run with: npm test
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const Game = require("../models/Game");
+const Player = require("../models/Player");
+const BotPlayer = require("../models/BotPlayer");
+const Trick = require("../models/Trick");
+const Card = require("../models/Card");
+const { titleFor } = require("../models/rules");
+const controller = require("../controllers/gameController");
+
+const C = (rank, suit = "Clubs") => new Card(rank, suit);
+
+// Build a game with fixed hands. The leader is seat 0 unless given.
+function setup(hands, options = {}, leaderSeat = 0) {
+  const game = new Game("TEST", hands.length, options);
+  hands.forEach((hand, i) => {
+    const p = new Player(`p${i}`, `P${i}`);
+    p.hand = hand.map(([r, s]) => C(r, s));
+    p.sortHand();
+    game.players.push(p);
+  });
+  game.phase = "playing";
+  game.round = 1;
+  game.trick = new Trick(game, leaderSeat);
+  const [a, b, c, d] = game.players;
+  return { game, t: game.trick, a, b, c, d };
+}
+
+const filler = (n, rank = "King") =>
+  ["Clubs", "Diamonds", "Spades", "Hearts"].slice(0, n).map((s) => [rank, s]);
+
+test("rejects duplicate or missing cards", () => {
+  const { t, a } = setup([[["5"], ["9"]], [["6"], ["7"]]]);
+  assert.equal(t.playCards(a, [C("5"), C("5")]).action, "error");
+  assert.equal(t.playCards(a, [C("Ace")]).action, "error");
+  assert.equal(a.hand.length, 2);
+});
+
+test("leader cannot pass", () => {
+  const { t, a } = setup([[["5"], ["9"]], [["6"], ["7"]]]);
+  assert.equal(t.passTurn(a).action, "error");
+});
+
+test("trick ends when everyone else passes; winner leads", () => {
+  const { t, a, b, c } = setup([
+    [["5"], ["9"]],
+    [["6"], ["7"]],
+    [["8"], ["10"]],
+  ]);
+  t.playCards(a, [C("9")]);
+  assert.equal(t.getCurrentPlayer(), b);
+  t.passTurn(b);
+  assert.equal(t.getCurrentPlayer(), c);
+  const r = t.passTurn(c);
+  assert.equal(r.action, "trick_won");
+  assert.equal(t.getCurrentPlayer(), a);
+  assert.ok(t.isLeading());
+});
+
+test("must match set size and play same-or-higher rank", () => {
+  const { t, a, b } = setup([
+    [["5", "Clubs"], ["5", "Hearts"], ["Ace"]],
+    [["4", "Clubs"], ["4", "Hearts"], ["6", "Clubs"], ["King"]],
+  ]);
+  t.playCards(a, [C("5", "Clubs"), C("5", "Hearts")]);
+  assert.equal(t.playCards(b, [C("King")]).action, "error");
+  assert.equal(t.playCards(b, [C("4", "Clubs"), C("4", "Hearts")]).action, "error");
+});
+
+test("matching rank skips the next player", () => {
+  const { t, a, b, c, d } = setup([
+    [["7", "Clubs"], ["Ace"]],
+    [["7", "Hearts"], ["King"]],
+    [["8"], ["Queen"]],
+    [["9"], ["Jack"]],
+  ]);
+  t.playCards(a, [C("7", "Clubs")]);
+  const r = t.playCards(b, [C("7", "Hearts")]);
+  assert.equal(r.skippedPlayer, c);
+  assert.equal(t.getCurrentPlayer(), d);
+});
+
+test("match-skip back to the only other player wins the trick", () => {
+  const { t, a, b } = setup([
+    [["7", "Clubs"], ["Ace"]],
+    [["7", "Hearts"], ["King"]],
+  ]);
+  t.playCards(a, [C("7", "Clubs")]);
+  const r = t.playCards(b, [C("7", "Hearts")]);
+  assert.equal(r.trickWinner, b);
+  assert.equal(t.getCurrentPlayer(), b);
+  assert.ok(t.isLeading());
+});
+
+test("with matchSkips off, equal rank is rejected", () => {
+  const { t, a, b } = setup(
+    [[["7", "Clubs"], ["Ace"]], [["7", "Hearts"], ["King"]]],
+    { matchSkips: false }
+  );
+  t.playCards(a, [C("7", "Clubs")]);
+  assert.equal(t.playCards(b, [C("7", "Hearts")]).action, "error");
+});
+
+test("by default a player who passed is out until the trick ends", () => {
+  const { t, a, b, c } = setup([
+    [["5"], ["9"], ["Ace"]],
+    [["6"], ["7"], ["2"]],
+    [["8"], ["10"], ["King"]],
+  ]);
+  t.playCards(a, [C("5")]);
+  t.passTurn(b);
+  t.playCards(c, [C("8")]);
+  assert.equal(t.getCurrentPlayer(), a); // b is skipped
+  t.playCards(a, [C("9")]);
+  assert.equal(t.getCurrentPlayer(), c); // b still out
+});
+
+test("with re-entry on, a passed player gets another turn", () => {
+  const { t, a, b, c } = setup(
+    [
+      [["5"], ["9"], ["Ace"]],
+      [["6"], ["7"], ["2"]],
+      [["8"], ["10"], ["King"]],
+    ],
+    { allowReentryAfterPass: true }
+  );
+  t.playCards(a, [C("5")]);
+  t.passTurn(b);
+  t.playCards(c, [C("8")]);
+  t.playCards(a, [C("9")]);
+  assert.equal(t.getCurrentPlayer(), b);
+});
+
+test("2 of Hearts beats a pair and clears the trick", () => {
+  const { t, a, b, c } = setup([
+    [["Ace", "Clubs"], ["Ace", "Spades"], ["3"]],
+    [["2", "Hearts"], ["4"], ["5"]],
+    [["8"], ["10"], ["King"]],
+  ]);
+  t.playCards(a, [C("Ace", "Clubs"), C("Ace", "Spades")]);
+  const r = t.playCards(b, [C("2", "Hearts")]);
+  assert.equal(r.cleared, true);
+  assert.equal(t.getCurrentPlayer(), b);
+  assert.ok(t.isLeading());
+  assert.equal(c.hand.length, 3);
+});
+
+test("2 of Hearts has no special power when the option is off", () => {
+  const { t, a, b } = setup(
+    [
+      [["Ace", "Clubs"], ["Ace", "Spades"], ["3"]],
+      [["2", "Hearts"], ["4"], ["5"]],
+    ],
+    { twoOfHeartsClears: false }
+  );
+  t.playCards(a, [C("Ace", "Clubs"), C("Ace", "Spades")]);
+  assert.equal(t.playCards(b, [C("2", "Hearts")]).action, "error");
+});
+
+test("when the trick winner has gone out, the next player clockwise leads", () => {
+  const { t, a, b, c } = setup([
+    [["Ace"]],
+    [["6"], ["7"]],
+    [["8"], ["10"]],
+  ]);
+  const r = t.playCards(a, [C("Ace")]);
+  assert.equal(r.finishedPlayers[0].title, "President");
+  assert.equal(t.getCurrentPlayer(), b);
+  t.passTurn(b);
+  const r2 = t.passTurn(c);
+  assert.equal(r2.action, "trick_won");
+  assert.equal(t.getCurrentPlayer(), b);
+  assert.ok(t.isLeading());
+});
+
+test("round ends when one player is left, with correct titles", () => {
+  const { game, t, a, b } = setup([[["Ace"]], [["6"], ["7"]]]);
+  const r = t.playCards(a, [C("Ace")]);
+  assert.equal(r.action, "round_end");
+  assert.deepEqual(
+    game.finishedPlayers.map((f) => [f.id, f.title]),
+    [["p0", "President"], ["p1", "Scum"]]
+  );
+  assert.equal(game.phase, "round_over");
+  assert.deepEqual(game.leaderboard.p1.results, ["Scum"]);
+});
+
+test("titles by table size", () => {
+  const titles = (n) => Array.from({ length: n }, (_, i) => titleFor(i + 1, n));
+  assert.deepEqual(titles(2), ["President", "Scum"]);
+  assert.deepEqual(titles(3), ["President", "Neutral", "Scum"]);
+  assert.deepEqual(titles(4), ["President", "Vice President", "Vice Scum", "Scum"]);
+  assert.deepEqual(titles(5), ["President", "Vice President", "Neutral", "Vice Scum", "Scum"]);
+});
+
+test("3 of Clubs leads round 1; Scum leads later with card exchange", () => {
+  const game = new Game("X", 4, {});
+  for (let i = 0; i < 4; i++) game.players.push(new Player(`p${i}`, `P${i}`));
+  game.startRound();
+  const leader = game.trick.getCurrentPlayer();
+  assert.ok(leader.hand.some((c) => c.rank === "3" && c.suit === "Clubs"));
+
+  game.previousTitles = { p0: "President", p1: "Vice President", p2: "Vice Scum", p3: "Scum" };
+  game.startRound();
+  assert.equal(game.trick.getCurrentPlayer().id, "p3");
+  assert.equal(game.exchanges.length, 2);
+  const [main, vice] = game.exchanges;
+  assert.equal(main.given.length, 2);
+  assert.equal(vice.given.length, 1);
+  // President ends up with the best cards Scum had.
+  const p0 = game.getPlayer("p0");
+  main.given.forEach((c) => assert.ok(p0.hasCard(c)));
+  assert.equal(game.players.reduce((n, p) => n + p.hand.length, 0), 52);
+  // Other players don't see which cards were exchanged.
+  assert.equal(game.stateFor("p1").exchanges[0].given, 2);
+  assert.equal(game.stateFor("p1").exchanges[0].returned, 2);
+  assert.equal(game.phase, "playing");
+  assert.ok(Array.isArray(game.stateFor("p0").exchanges[0].given));
+});
+
+test("manual exchange: President and VP choose cards to give back", () => {
+  const game = new Game("X", 4, { chooseExchangeCards: true, turnSeconds: 0 });
+  for (let i = 0; i < 4; i++) game.players.push(new Player(`p${i}`, `P${i}`));
+  game.previousTitles = { p0: "President", p1: "Vice President", p2: "Vice Scum", p3: "Scum" };
+  game.startRound();
+  assert.equal(game.phase, "exchange");
+  assert.equal(game.trick, null);
+
+  const [pres, vp, vscum, scum] = game.players;
+  // Scum and Vice Scum's best cards moved automatically.
+  assert.equal(pres.hand.length, 15);
+  assert.equal(scum.hand.length, 11);
+  assert.equal(vp.hand.length, 14);
+  assert.deepEqual(game.stateFor("p0").pendingExchange, { count: 2, to: game.exchanges[0].from });
+  assert.equal(game.stateFor("p3").pendingExchange, null);
+
+  // Wrong count / someone else's turn to choose.
+  assert.equal(game.chooseExchangeCards(pres, [pres.hand[0]]).success, false);
+  assert.equal(game.chooseExchangeCards(scum, scum.hand.slice(0, 2)).success, false);
+
+  // President gives away their two highest cards (any cards are allowed).
+  const gift = pres.hand.slice(-2).map((c) => ({ rank: c.rank, suit: c.suit }));
+  assert.equal(game.chooseExchangeCards(pres, gift).done, false);
+  gift.forEach((c) => assert.ok(scum.hasCard(c)));
+  assert.equal(game.phase, "exchange");
+
+  assert.equal(game.chooseExchangeCards(vp, [vp.hand[3]]).done, true);
+  assert.equal(game.phase, "playing");
+  assert.equal(game.trick.getCurrentPlayer(), scum);
+  assert.ok(game.players.every((p) => p.hand.length === 13));
+});
+
+test("manual exchange times out to the lowest cards; bots choose instantly", () => {
+  const game = new Game("X", 4, { chooseExchangeCards: true });
+  game.players.push(new BotPlayer("p0", "B0"));
+  for (let i = 1; i < 4; i++) game.players.push(new Player(`p${i}`, `P${i}`));
+  game.previousTitles = { p0: "President", p1: "Vice President", p2: "Vice Scum", p3: "Scum" };
+  game.startRound();
+  assert.equal(game.pendingExchanges().length, 1); // only the human VP is left
+  game.autoCompleteExchange();
+  assert.equal(game.phase, "playing");
+});
+
+test("state only exposes the viewer's hand", () => {
+  const { game } = setup([[["5"], ["9"]], [["6"], ["7"]]]);
+  const s = game.stateFor("p0");
+  assert.equal(s.myHand.length, 2);
+  assert.ok(s.players.every((p) => !("hand" in p)));
+  assert.equal(s.players[1].cardCount, 2);
+});
+
+test("controller: bots cannot fill every seat; duplicate names get a suffix", () => {
+  assert.equal(controller.createGame({ numPlayers: 3, numBots: 3 }).success, false);
+  const { game } = controller.createGame({ numPlayers: 3, numBots: 0 });
+  controller.joinGame(game.code, "Sam");
+  const r = controller.joinGame(game.code, "sam");
+  assert.equal(r.player.name, "sam 2");
+  controller.joinGame(game.code, "Kim");
+  assert.equal(game.phase, "playing");
+  assert.equal(controller.joinGame(game.code, "Late").success, false);
+  controller.deleteGame(game.code);
+});
+
+// Play many full rounds with bots only, using every rule combination, and check
+// the game always finishes and no cards are lost or duplicated.
+test("simulated bot games always finish cleanly", () => {
+  const difficulties = ["easy", "medium", "hard"];
+  let rounds = 0;
+  for (let players = 2; players <= 8; players++) {
+    for (const reentry of [false, true]) {
+      for (const matchSkips of [false, true]) {
+        for (const two of [false, true]) {
+          const game = new Game("SIM", players, {
+            allowReentryAfterPass: reentry,
+            matchSkips,
+            twoOfHeartsClears: two,
+          });
+          for (let i = 0; i < players; i++) {
+            game.players.push(new BotPlayer(`b${i}`, `B${i}`, difficulties[i % 3]));
+          }
+          for (let round = 0; round < 6; round++) {
+            game.startRound();
+            let steps = 0;
+            while (game.phase === "playing") {
+              const r = controller.actForCurrentPlayer(game);
+              assert.ok(r.success, r.error);
+              const inHands = game.players.reduce((n, p) => n + p.hand.length, 0);
+              const played = game.trick.playedCards.reduce((n, p) => n + p.cards.length, 0);
+              assert.equal(inHands + played, 52);
+              assert.ok(++steps < 2000, "round did not finish");
+            }
+            assert.equal(game.finishedPlayers.length, players);
+            assert.equal(new Set(game.finishedPlayers.map((f) => f.id)).size, players);
+            rounds++;
+          }
+        }
+      }
+    }
+  }
+  assert.ok(rounds > 300);
+});

@@ -1,269 +1,163 @@
 // models/BotPlayer.js
 const Player = require("./Player");
+const { rankValue, isTwoOfHearts } = require("./rules");
 
-// Bot name variety
 const BOT_NAMES = [
   "Alpha", "Beta", "Gamma", "Delta", "Epsilon",
   "Zeta", "Theta", "Sigma", "Omega", "Phoenix",
-  "Nova", "Titan", "Atlas", "Orion", "Nebula"
+  "Nova", "Titan", "Atlas", "Orion", "Nebula",
 ];
 
 class BotPlayer extends Player {
-  /**
-   * Creates a new bot player
-   * @param {string} id - Unique identifier for the bot
-   * @param {string} name - Display name for the bot
-   * @param {string} difficulty - Bot difficulty level: 'easy', 'medium', 'hard'
-   */
   constructor(id, name, difficulty = "medium") {
     super(id, name);
     this.isBot = true;
+    this.connected = true;
     this.difficulty = difficulty;
   }
 
-  /**
-   * Generate a unique bot name from the predefined list
-   * @param {number} index - Index for name selection
-   * @returns {string} Bot name
-   */
   static generateBotName(index) {
     return BOT_NAMES[index % BOT_NAMES.length];
   }
 
   /**
-   * Main function to make a move automatically based on difficulty
-   * @param {Trick} trick - Current trick state
-   * @returns {Object} Move object with action and indices
+   * Decide a move for the current trick.
+   * @returns {{action: "play", cards: Array} | {action: "pass"}}
    */
   makeMove(trick) {
     try {
-      // Get all playable card combinations
-      const playableCardSets = this.getPlayableCardSets(trick);
+      const options = this.getPlayableSets(trick);
+      const leading = trick.isLeading();
 
-      if (playableCardSets.length === 0) {
-        // No valid cards to play, pass turn
+      if (options.length === 0) {
+        // Leading always has an option, so this only happens when following.
         return { action: "pass" };
       }
 
-      // Choose cards based on difficulty
-      let chosenCards;
+      let choice;
       switch (this.difficulty) {
         case "easy":
-          chosenCards = this.makeEasyMove(playableCardSets);
+          choice = this.lowest(options);
           break;
         case "hard":
-          chosenCards = this.makeHardMove(playableCardSets, trick);
+          choice = this.chooseHard(options, trick, leading);
           break;
-        case "medium":
         default:
-          chosenCards = this.makeMediumMove(playableCardSets);
-          break;
+          choice = this.chooseMedium(options, leading);
       }
 
-      // Convert chosen cards to indices in hand
-      const indices = this.getCardIndices(chosenCards);
-
-      return { action: "play", indices };
+      if (!choice) return leading ? { action: "play", cards: [this.hand[0]] } : { action: "pass" };
+      return { action: "play", cards: choice };
     } catch (error) {
-      console.error(`Bot ${this.name} encountered error during makeMove:`, error);
-      // Fallback to passing on error
-      return { action: "pass" };
+      console.error(`Bot ${this.name} failed to choose a move:`, error);
+      return trick.isLeading()
+        ? { action: "play", cards: [this.hand[0]] }
+        : { action: "pass" };
     }
   }
 
-  /**
-   * Easy difficulty: Plays lowest valid cards without much strategy
-   * @param {Array} playableCardSets - Array of playable card combinations
-   * @returns {Array} Selected cards to play
-   */
-  makeEasyMove(playableCardSets) {
-    // Sort by rank and return the lowest
-    const sorted = [...playableCardSets].sort((a, b) =>
-      this.getRankValue(a[0].rank) - this.getRankValue(b[0].rank)
-    );
-    return sorted[0];
-  }
-
-  /**
-   * Medium difficulty: Balances between conserving high cards and playing strategically
-   * @param {Array} playableCardSets - Array of playable card combinations
-   * @returns {Array} Selected cards to play
-   */
-  makeMediumMove(playableCardSets) {
-    // Prefer playing singles/pairs over higher combinations if hand is small
-    if (this.hand.length <= 5) {
-      // Try to get rid of low-mid range cards
-      const sorted = [...playableCardSets].sort((a, b) =>
-        this.getRankValue(a[0].rank) - this.getRankValue(b[0].rank)
-      );
-      // Play from lower third of playable options
-      const targetIndex = Math.floor(sorted.length / 3);
-      return sorted[targetIndex];
-    }
-
-    // Otherwise play lowest
-    return this.makeEasyMove(playableCardSets);
-  }
-
-  /**
-   * Hard difficulty: Strategic play to optimize winning chances
-   * @param {Array} playableCardSets - Array of playable card combinations
-   * @param {Trick} trick - Current trick state
-   * @returns {Array} Selected cards to play
-   */
-  makeHardMove(playableCardSets, trick) {
-    const handSize = this.hand.length;
-
-    // End game strategy: If few cards left, try to finish
-    if (handSize <= 3) {
-      // Look for cards that could potentially skip next player
-      if (trick.lastPlayedCards && trick.lastPlayedCards.length > 0) {
-        const lastRank = trick.lastPlayedCards[0].rank;
-        const sameRankPlay = playableCardSets.find(cards =>
-          cards[0].rank === lastRank
-        );
-        if (sameRankPlay) {
-          return sameRankPlay; // This will skip the next player
-        }
-      }
-
-      // Otherwise play highest to get rid of problem cards
-      const sorted = [...playableCardSets].sort((a, b) =>
-        this.getRankValue(b[0].rank) - this.getRankValue(a[0].rank)
-      );
-      return sorted[0];
-    }
-
-    // Mid game: Prefer playing multiples to reduce hand faster
-    if (handSize > 5) {
-      // Sort by number of cards (prefer pairs/triples) then by rank
-      const sorted = [...playableCardSets].sort((a, b) => {
-        if (b.length !== a.length) {
-          return b.length - a.length; // Prefer more cards
-        }
-        return this.getRankValue(a[0].rank) - this.getRankValue(b[0].rank); // Then lower rank
-      });
-      return sorted[0];
-    }
-
-    // Default to medium strategy
-    return this.makeMediumMove(playableCardSets);
-  }
-
-  /**
-   * Get all valid card combinations that can be played
-   * @param {Trick} trick - Current trick state
-   * @returns {Array} Array of playable card sets
-   */
-  getPlayableCardSets(trick) {
-    const playableCardSets = [];
-
-    // Determine how many cards we need to play
-    const numCardsToPlay = trick.cardsToPlay || 1;
-
-    // Group cards by rank
-    const cardsByRank = this.groupCardsByRank();
-
-    // For each rank, check if we can play that many cards
-    for (const cards of Object.values(cardsByRank)) {
-      // Can we play exactly numCardsToPlay cards of this rank?
-      if (cards.length >= numCardsToPlay) {
-        // Generate all combinations of this rank with the required count
-        const combinations = this.getCombinations(cards, numCardsToPlay);
-
-        // Validate each combination
-        for (const combo of combinations) {
-          const validationResult = trick.validateMove(combo);
-          if (validationResult.valid) {
-            playableCardSets.push(combo);
-          }
-        }
-      }
-    }
-
-    return playableCardSets;
-  }
-
-  /**
-   * Group cards in hand by their rank
-   * @returns {Object} Object with ranks as keys and arrays of cards as values
-   */
-  groupCardsByRank() {
-    const grouped = {};
-
+  // All legal plays, using the trick's own validation.
+  getPlayableSets(trick) {
+    const byRank = {};
     for (const card of this.hand) {
-      if (!grouped[card.rank]) {
-        grouped[card.rank] = [];
-      }
-      grouped[card.rank].push(card);
+      (byRank[card.rank] = byRank[card.rank] || []).push(card);
     }
 
-    return grouped;
-  }
-
-  /**
-   * Get all combinations of cards from an array
-   * @param {Array} cards - Array of cards
-   * @param {number} count - Number of cards to select
-   * @returns {Array} Array of card combinations
-   */
-  getCombinations(cards, count) {
-    // For Presidents, we typically just need the first N cards of the same rank
-    // since all cards of the same rank are equivalent
-    if (cards.length < count) {
-      return [];
-    }
-
-    // Return just the first combination (since same rank cards are interchangeable)
-    return [cards.slice(0, count)];
-  }
-
-  /**
-   * Convert cards to their indices in the hand
-   * @param {Array} cards - Cards to find indices for
-   * @returns {Array} Array of indices
-   */
-  getCardIndices(cards) {
-    const indices = [];
-    const handCopy = [...this.hand];
-
-    for (const card of cards) {
-      const index = handCopy.findIndex(
-        (c) => c.rank === card.rank && c.suit === card.suit
-      );
-
-      if (index !== -1) {
-        indices.push(index);
-        // Mark as used to avoid duplicate indices
-        handCopy[index] = null;
+    const sets = [];
+    for (const cards of Object.values(byRank)) {
+      const sizes = trick.isLeading()
+        ? Array.from({ length: cards.length }, (_, i) => i + 1)
+        : [trick.cardsToPlay];
+      for (const size of sizes) {
+        if (cards.length < size) continue;
+        // Keep the 2 of Hearts out of ordinary sets so it stays available.
+        const ordered = [...cards].sort(
+          (a, b) => Number(isTwoOfHearts(a)) - Number(isTwoOfHearts(b))
+        );
+        const combo = ordered.slice(0, size);
+        if (trick.validateMove(this, combo).valid) sets.push(combo);
       }
     }
 
-    return indices;
+    const twoH = this.hand.find(isTwoOfHearts);
+    if (twoH && !sets.some((s) => s.length === 1 && s[0] === twoH)) {
+      if (trick.validateMove(this, [twoH]).valid) sets.push([twoH]);
+    }
+    return sets;
   }
 
-  /**
-   * Get numeric value for a card rank (for comparison)
-   * @param {string} rank - Card rank
-   * @returns {number} Numeric rank value
-   */
-  getRankValue(rank) {
-    const rankOrder = {
-      3: 1,
-      4: 2,
-      5: 3,
-      6: 4,
-      7: 5,
-      8: 6,
-      9: 7,
-      10: 8,
-      Jack: 9,
-      Queen: 10,
-      King: 11,
-      Ace: 12,
-      2: 13,
-    };
-    return rankOrder[rank] || 0;
+  isWild(set) {
+    return set.length === 1 && isTwoOfHearts(set[0]);
+  }
+
+  // How many cards of this rank the bot holds (to avoid breaking up sets).
+  groupSize(rank) {
+    return this.hand.filter((c) => c.rank === rank).length;
+  }
+
+  sortByRank(sets) {
+    return [...sets].sort(
+      (a, b) => rankValue(a[0].rank) - rankValue(b[0].rank) || b.length - a.length
+    );
+  }
+
+  lowest(sets) {
+    const normal = sets.filter((s) => !this.isWild(s));
+    return this.sortByRank(normal.length ? normal : sets)[0];
+  }
+
+  chooseMedium(sets, leading) {
+    const normal = sets.filter((s) => !this.isWild(s));
+    if (leading) {
+      // Lead with the lowest rank, playing the whole group.
+      const full = normal.filter((s) => s.length === this.groupSize(s[0].rank));
+      return this.sortByRank(full.length ? full : normal)[0];
+    }
+    // Following: prefer not to break up larger groups.
+    const intact = normal.filter((s) => s.length === this.groupSize(s[0].rank));
+    if (intact.length) return this.sortByRank(intact)[0];
+    if (normal.length) return this.sortByRank(normal)[0];
+    // Only the 2 of Hearts is playable: use it if the hand is getting small.
+    return this.hand.length <= 4 ? sets[0] : null;
+  }
+
+  chooseHard(sets, trick, leading) {
+    const normal = sets.filter((s) => !this.isWild(s));
+    const wild = sets.find((s) => this.isWild(s));
+
+    // Can finish right now? Do it.
+    const finishing = sets.find((s) => s.length === this.hand.length);
+    if (finishing) return finishing;
+
+    if (leading) {
+      // Lead the largest low group to shed cards fast; keep 2s for later.
+      const full = normal.filter((s) => s.length === this.groupSize(s[0].rank));
+      const pool = full.length ? full : normal;
+      const nonTwos = pool.filter((s) => s[0].rank !== "2");
+      const candidates = nonTwos.length ? nonTwos : pool;
+      return [...candidates].sort(
+        (a, b) => b.length - a.length || rankValue(a[0].rank) - rankValue(b[0].rank)
+      )[0];
+    }
+
+    // Matching skips the next player; take it with low/mid cards.
+    const lastRank = trick.lastPlayedCards[0].rank;
+    const match = normal.find(
+      (s) => s[0].rank === lastRank && rankValue(lastRank) < rankValue("Ace")
+    );
+    if (match) return match;
+
+    const intact = normal.filter((s) => s.length === this.groupSize(s[0].rank));
+    const pool = intact.length ? intact : normal;
+    const cheap = pool.filter((s) => s[0].rank !== "2");
+    if (cheap.length) return this.sortByRank(cheap)[0];
+
+    // Only 2s or the 2 of Hearts left to play: spend them late in the round.
+    if (this.hand.length <= 5) {
+      if (pool.length) return this.sortByRank(pool)[0];
+      if (wild) return wild;
+    }
+    return null;
   }
 }
 

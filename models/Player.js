@@ -1,9 +1,14 @@
 // models/Player.js
+const { compareCards } = require("./rules");
+
 class Player {
   constructor(id, name) {
-    this.id = id; // Socket ID or unique identifier
+    this.id = id; // Stable player id (survives reconnects)
     this.name = name;
     this.hand = [];
+    this.isBot = false;
+    this.socketId = null;
+    this.connected = false;
   }
 
   receiveCard(card) {
@@ -11,42 +16,30 @@ class Player {
   }
 
   sortHand() {
-    // Implement sorting logic based on game rules
-    // For simplicity, we'll sort by rank
-    this.hand.sort((a, b) => {
-      // Define rank order
-      const rankOrder = {
-        3: 1,
-        4: 2,
-        5: 3,
-        6: 4,
-        7: 5,
-        8: 6,
-        9: 7,
-        10: 8,
-        Jack: 9,
-        Queen: 10,
-        King: 11,
-        Ace: 12,
-        2: 13,
-      };
-      return rankOrder[a.rank] - rankOrder[b.rank];
-    });
+    this.hand.sort(compareCards);
   }
 
-  playCards(indices) {
-    // Remove cards from hand based on indices and return them
-    const playedCards = indices.map((index) => this.hand[index]);
-    // Remove cards from the player's hand
-    this.hand = this.hand.filter((_, idx) => !indices.includes(idx));
-    return playedCards;
+  hasCard(card) {
+    return this.hand.some((c) => c.rank === card.rank && c.suit === card.suit);
   }
 
-  toJSON() {
+  removeCards(cards) {
+    for (const card of cards) {
+      const idx = this.hand.findIndex(
+        (c) => c.rank === card.rank && c.suit === card.suit
+      );
+      if (idx !== -1) this.hand.splice(idx, 1);
+    }
+  }
+
+  // Public info everyone may see.
+  toPublicJSON() {
     return {
       id: this.id,
       name: this.name,
-      hand: this.hand.map(card => ({ rank: card.rank, suit: card.suit })),
+      isBot: this.isBot,
+      connected: this.isBot ? true : this.connected,
+      cardCount: this.hand.length,
     };
   }
 }
