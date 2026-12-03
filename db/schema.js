@@ -1,0 +1,53 @@
+// db/schema.js
+// App tables. Better Auth creates its own (user, session, account, verification)
+// first; these reference "user"(id). Every statement is idempotent, so this runs
+// on every start.
+const APP_SCHEMA = `
+CREATE TABLE IF NOT EXISTS game_record (
+  id          BIGSERIAL PRIMARY KEY,
+  code        TEXT NOT NULL,
+  num_players INT NOT NULL,
+  options     JSONB NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- One row per player per finished round (bots and guests without an account too).
+CREATE TABLE IF NOT EXISTS round_result (
+  id          BIGSERIAL PRIMARY KEY,
+  game_id     BIGINT NOT NULL REFERENCES game_record(id) ON DELETE CASCADE,
+  round       INT NOT NULL,
+  user_id     TEXT REFERENCES "user"(id) ON DELETE SET NULL,
+  player_name TEXT NOT NULL,
+  is_bot      BOOLEAN NOT NULL DEFAULT false,
+  bot_level   TEXT,
+  position    INT NOT NULL,
+  title       TEXT NOT NULL,
+  points      INT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS round_result_user_idx ON round_result (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS round_result_game_idx ON round_result (game_id, round);
+
+-- A friend request is a row with status 'pending'; accepting flips it to 'accepted'.
+CREATE TABLE IF NOT EXISTS friendship (
+  requester_id TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+  addressee_id TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+  status       TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (requester_id, addressee_id),
+  CHECK (requester_id <> addressee_id)
+);
+-- Only one row per pair, whichever way round it was sent.
+CREATE UNIQUE INDEX IF NOT EXISTS friendship_pair_idx
+  ON friendship (LEAST(requester_id, addressee_id), GREATEST(requester_id, addressee_id));
+CREATE INDEX IF NOT EXISTS friendship_addressee_idx ON friendship (addressee_id);
+`;
+
+async function migrate(pool, authOptions) {
+  const { getMigrations } = require("better-auth/db/migration");
+  const { runMigrations } = await getMigrations(authOptions);
+  await runMigrations();
+  await pool.query(APP_SCHEMA);
+}
+
+module.exports = { migrate, APP_SCHEMA };

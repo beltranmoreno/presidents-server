@@ -6,9 +6,87 @@ Game server for Presidents. The rules it enforces are in [RULES.md](./RULES.md).
 
 - `npm run dev`: start with nodemon on port 4000 (`PORT` overrides).
 - `npm start`: start the server.
-- `npm test`: rule unit tests plus a bot-only simulation of a few hundred rounds.
+- `npm test`: rule unit tests plus a bot-only simulation of a few hundred rounds. Database
+  tests run too when `TEST_DATABASE_URL` points at an empty Postgres database (they're skipped otherwise).
 
-Extra allowed client origins can be added with `CLIENT_ORIGINS` (comma separated).
+Both scripts load `.env` if there is one (Node 22.12+). See [.env.example](./.env.example).
+
+## Accounts, stats and friends
+
+These need Postgres. Without `DATABASE_URL` the server still runs games, but `/api` returns 503
+and nobody gets stats.
+
+- Every visitor gets a **guest** account automatically (Better Auth's anonymous plugin), so
+  their rounds are recorded from the first game. Signing up (username, email, password) turns
+  the guest into a real account; signing in to an existing account moves the guest's rounds into it.
+- **Google sign-in** runs in a popup (`oauthPopup` plugin): the popup does the OAuth flow on this
+  server's domain and posts the session token back to the client. The client then calls
+  `POST /api/claim-guest` with its old guest token to move the guest's rounds. Google accounts
+  start without a username and pick one on the profile page (friends need it). Signing in with
+  Google to an email that already has a password account links the two.
+- **Password reset**: `POST /api/auth/request-password-reset` emails a link (through Resend) that
+  lands on the client's `/reset-password?token=…`. Resetting signs the account out everywhere.
+- Auth is token based, not cookies: the client stores the token from the `set-auth-token`
+  response header and sends `Authorization: Bearer <token>` to the API and `auth: { token }`
+  in the Socket.IO handshake.
+- The tables are created on startup: Better Auth's own (`user`, `session`, `account`,
+  `verification`) and ours (`game_record`, `round_result`, `friendship`). See `db/schema.js`.
+
+### Environment
+
+| Variable | |
+|---|---|
+| `DATABASE_URL` | Postgres connection string. Leave unset to turn accounts off. |
+| `DATABASE_SSL` | `true` when the database needs TLS (e.g. Railway's public URL). |
+| `BETTER_AUTH_SECRET` | Random secret, `openssl rand -base64 32`. Required in production. |
+| `BETTER_AUTH_URL` | This server's public URL. |
+| `CLIENT_ORIGINS` | Extra allowed client origins, comma separated (localhost:3000 and the Vercel app are built in). |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google sign-in. Unset hides the button. |
+| `RESEND_API_KEY` | Sends password reset emails. Without it, development logs the link. |
+| `EMAIL_FROM` | Sender, e.g. `Presidents <noreply@yourdomain.com>` (domain verified in Resend). |
+| `NODE_ENV` | `production` when deployed. |
+
+`GET /health` reports `{ accounts, google, passwordReset }` so the client only shows what's enabled.
+
+### Google setup
+
+1. Google Cloud Console → APIs & Services → Credentials → Create OAuth client ID → Web application.
+2. Authorized redirect URI: `<BETTER_AUTH_URL>/api/auth/callback/google`
+   (e.g. `http://localhost:4000/api/auth/callback/google` for local development).
+3. Copy the client ID and secret into `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+
+### Resend setup
+
+Create an API key, verify your sending domain, and set `RESEND_API_KEY` and `EMAIL_FROM`.
+
+The client needs `NEXT_PUBLIC_BACKEND_URL` set to this server's URL.
+
+### Deploying on Railway
+
+1. Create a project with this repo as a service and add a **Postgres** database.
+2. On the server service, set `DATABASE_URL` to `${{Postgres.DATABASE_URL}}` (private network,
+   no `DATABASE_SSL` needed), plus `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL` (the service's public
+   domain), `NODE_ENV=production`, the Google and Resend variables, and `CLIENT_ORIGINS` if the
+   client is on a custom domain. Add the production redirect URI to the Google OAuth client.
+3. Railway sets `PORT`. Deploy; the first start creates the tables.
+4. Point the client's `NEXT_PUBLIC_BACKEND_URL` at the service's domain.
+
+### HTTP API
+
+Better Auth's routes are under `/api/auth/*` (sign-up, sign-in, anonymous sign-in, get-session,
+sign-out). Ours need a session and answer JSON (`{ error }` on failure):
+
+| Route | |
+|---|---|
+| `GET /api/me` | `{ user, stats }` |
+| `POST /api/claim-guest` | `{ guestToken }`: move that guest's rounds to the signed-in account and delete the guest. |
+| `GET /api/users/:username` | Another player's public profile and stats. |
+| `GET /api/friends` | `{ friends (with online, stats), incoming, outgoing, leaderboard }` |
+| `POST /api/friends/requests` | `{ username }`: send a request (accepts theirs if they already asked). |
+| `POST /api/friends/:id/accept` | Accept a request. |
+| `DELETE /api/friends/:id` | Remove a friend, or decline / cancel a request. |
+
+Guests, and accounts without a username, get 403 on the friend routes.
 
 ## Socket protocol
 
@@ -28,6 +106,7 @@ don't need the game code.
 | `passTurn` | `{}` | `{ success }` |
 | `exchangeCards` | `{ cards: [{ rank, suit }] }` (President / VP during `exchange`) | `{ success }` |
 | `playAgain` | `{}` | `{ success }` |
+| `inviteFriend` | `{ userId }` (signed-in host of a waiting game; the friend must be online) | `{ success }` |
 
 `options` are the house rules; see RULES.md.
 
@@ -40,6 +119,10 @@ don't need the game code.
   `leaderboard`, `playAgainVotes`, `turnDeadline` (ms timestamp), `options`.
 - `gameEvent`: `{ type, message, playerId? }` where `type` is one of `round_start`, `exchange_start`, `skip`, `clear`,
   `trick`, `finish`, `timeout` or `round_end`.
+- `gameInvite`: `{ from, gameCode, seatsLeft }`, a friend invited you.
+- `friendRequest`: `{ from }`, someone sent you a friend request.
+- `friendsChanged`: `{}`, your friends list changed (accepted, removed).
+- `presence`: `{ userId, online }`, sent to your friends when you come online or go offline.
 
 ## Layout
 
@@ -50,3 +133,7 @@ don't need the game code.
 - `models/botSearch.js`: look-ahead for hard bots (simulates the rest of the round against random guesses of the hidden cards).
 - `controllers/gameController.js`: game store and input validation.
 - `server.js`: sockets, turn timer, bot scheduling, cleanup of abandoned games.
+- `auth.js`: Better Auth setup (guest, username, bearer and Google popup plugins; password reset).
+- `email.js`: Resend client and the reset email.
+- `api.js`: the `/api` routes above. `presence.js`: who's online.
+- `db/`: connection pool, schema, stats and friends queries.

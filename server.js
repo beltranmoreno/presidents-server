@@ -3,7 +3,15 @@ const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
 const cors = require("cors");
+const { toNodeHandler } = require("better-auth/node");
 const GameController = require("./controllers/gameController");
+const { getPool } = require("./db/pool");
+const { migrate } = require("./db/schema");
+const { recordRound } = require("./db/stats");
+const friendsDb = require("./db/friends");
+const { authOptions, authFeatures, createAuth, userFromToken } = require("./auth");
+const { createApi } = require("./api");
+const Presence = require("./presence");
 
 const ALLOWED_ORIGINS = [
   "http://localhost:3000",
@@ -20,9 +28,38 @@ const io = new Server(server, {
   cors: { origin: ALLOWED_ORIGINS, methods: ["GET", "POST"] },
 });
 
-app.use(cors({ origin: ALLOWED_ORIGINS, methods: ["GET", "POST"] }));
+app.use(
+  cors({
+    origin: ALLOWED_ORIGINS,
+    methods: ["GET", "POST", "DELETE"],
+    // The bearer plugin returns the session token in this header after sign-in.
+    exposedHeaders: ["set-auth-token"],
+  })
+);
 app.use(express.static("public"));
-app.get("/health", (_req, res) => res.json({ ok: true }));
+app.get("/health", (_req, res) =>
+  res.json({ ok: true, accounts: !!auth, ...(auth ? authFeatures() : { google: false, passwordReset: false }) })
+);
+
+// ---------- Accounts (only when DATABASE_URL is set) ----------
+
+const pool = getPool();
+const authConfig = pool ? authOptions({ pool, trustedOrigins: ALLOWED_ORIGINS }) : null;
+const auth = authConfig ? createAuth(authConfig) : null;
+const presence = new Presence();
+
+// Send an event to every open socket of a user.
+function notify(userId, event, payload) {
+  for (const id of presence.socketsOf(userId)) io.to(id).emit(event, payload);
+}
+
+if (auth) {
+  // Better Auth parses its own bodies, so it's mounted before any JSON parser.
+  app.all("/api/auth/*", toNodeHandler(auth));
+  app.use("/api", createApi({ pool, auth, presence, notify }));
+} else {
+  app.use("/api", (_req, res) => res.status(503).json({ error: "Accounts are not enabled on this server." }));
+}
 
 const turnTimers = new Map(); // gameCode -> timeout handle
 const cleanupTimers = new Map(); // gameCode -> timeout handle
@@ -105,6 +142,9 @@ function afterChange(game, result) {
   scheduleTurn(game);
   broadcastState(game);
   if (result) eventsFor(game, result).forEach((e) => emitEvent(game, e));
+  if (pool && result && result.action === "round_end") {
+    recordRound(pool, game).catch((err) => console.error(`[${game.code}] saving round failed:`, err));
+  }
 }
 
 function announceRoundStart(game) {
@@ -225,13 +265,15 @@ function attach(socket, game, player) {
   if (player.socketId && player.socketId !== socket.id) {
     const old = io.sockets.sockets.get(player.socketId);
     if (old) {
-      old.data = {};
+      old.data = { user: old.data.user };
       old.leave(game.code);
     }
   }
   player.socketId = socket.id;
   player.connected = true;
-  socket.data = { gameCode: game.code, playerId: player.id };
+  // Results of this seat count towards the signed-in user's stats.
+  if (!player.userId && socket.data.user) player.userId = socket.data.user.id;
+  socket.data = { user: socket.data.user, gameCode: game.code, playerId: player.id };
   socket.join(game.code);
   checkAbandoned(game);
 }
@@ -245,7 +287,50 @@ function seat(socket) {
   return { game, player };
 }
 
+// Who is behind this socket (null for clients without a session).
+io.use(async (socket, next) => {
+  socket.data = { user: await userFromToken(auth, socket.handshake.auth && socket.handshake.auth.token) };
+  next();
+});
+
+// Tell a user's online friends when they come online or go offline.
+async function announcePresence(userId, online) {
+  try {
+    for (const id of await friendsDb.friendIds(pool, userId)) notify(id, "presence", { userId, online });
+  } catch (err) {
+    console.error("presence update failed:", err);
+  }
+}
+
 io.on("connection", (socket) => {
+  const user = socket.data.user;
+  if (user && presence.add(user.id, socket.id) && !user.isGuest) announcePresence(user.id, true);
+  socket.on("disconnect", () => {
+    if (user && presence.remove(user.id, socket.id) && !user.isGuest) announcePresence(user.id, false);
+  });
+
+  // Invite an online friend to the game this socket is waiting in.
+  socket.on("inviteFriend", async ({ userId } = {}, cb) => {
+    cb = reply(cb);
+    try {
+      const s = seat(socket);
+      if (!user || user.isGuest) return cb({ error: "Create an account to invite friends." });
+      if (!s) return cb({ error: "You are not in a game." });
+      if (s.game.phase !== "waiting" || s.game.isFull) return cb({ error: "This game has no open seats." });
+      if (!(await friendsDb.areFriends(pool, user.id, userId))) return cb({ error: "You can only invite friends." });
+      if (!presence.isOnline(userId)) return cb({ error: "They're offline right now." });
+      notify(userId, "gameInvite", {
+        from: { id: user.id, name: user.name, username: user.username },
+        gameCode: s.game.code,
+        seatsLeft: s.game.numPlayers - s.game.players.length,
+      });
+      cb({ success: true });
+    } catch (err) {
+      console.error("inviteFriend failed:", err);
+      cb({ error: "Could not send the invite." });
+    }
+  });
+
   socket.on("createGame", (payload = {}, cb) => {
     cb = reply(cb);
     try {
@@ -361,6 +446,20 @@ io.on("connection", (socket) => {
 });
 
 const PORT = process.env.PORT || 4000;
-server.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
+
+async function start() {
+  if (pool) {
+    await migrate(pool, authConfig);
+    console.log("Accounts enabled (database ready).");
+  } else {
+    console.log("DATABASE_URL not set: accounts, stats and friends are disabled.");
+  }
+  server.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+  });
+}
+
+start().catch((err) => {
+  console.error("Failed to start:", err);
+  process.exit(1);
 });

@@ -67,7 +67,17 @@ function titleFor(position, n) {
   return "Neutral";
 }
 
+// Points per title, used for stats and leaderboards.
+const TITLE_POINTS = Object.freeze({
+  President: 2,
+  "Vice President": 1,
+  Neutral: 0,
+  "Vice Scum": -1,
+  Scum: -2,
+});
+
 module.exports = {
+  TITLE_POINTS,
   RANK_ORDER,
   SUITS,
   rankValue,
