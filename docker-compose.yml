@@ -1,0 +1,22 @@
+# Local Postgres for development: docker compose up -d
+# Data lives in the named volume "presidents-pg", so it survives restarts and
+# `docker compose down` (add -v to wipe it). Only reachable from this machine.
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: presidents
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-presidents-dev}
+      POSTGRES_DB: presidents
+    ports:
+      - "127.0.0.1:5436:5432"
+    volumes:
+      - presidents-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U presidents"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  presidents-pg:

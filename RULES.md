@@ -12,6 +12,7 @@ The server enforces these rules (`models/Trick.js`, `models/Game.js`). The clien
 - **Matching the rank** of the last play skips the next player.
 - **Passing:** by default a player who passes is out until the trick ends.
 - When every other active player has passed or been skipped since the last play, the last player to play wins the trick and leads the next one. If they have already gone out, the next active player clockwise leads.
+- **Going out clears** (house rule, off by default): when a player plays their last card, the pile clears and the next player still in the round leads. Nobody gets to answer that last play.
 - **2♥:** played alone, the 2 of Hearts beats anything (any set size, any rank) and clears the trick. Its player leads next, or the next player clockwise leads if that was their last card.
 
 ## Titles
@@ -31,6 +32,14 @@ Assigned in the order players go out:
   2. The President gives 2 cards back to the Scum, and the Vice President gives 1 back to the Vice Scum. By default these are their lowest cards, given automatically. With `chooseExchangeCards`, they pick the cards (any cards in hand). Bots always give their lowest. If the turn timer runs out, the lowest cards are given. Play starts once every exchange is done.
 - The next round starts when every connected human has voted to play again.
 
+## Matches
+The game creator picks the length (`matchType` / `matchTarget` options):
+- **Endless** (default): rounds go on until everyone leaves.
+- **Rounds**: after `matchTarget` rounds, the most title points wins.
+- **Points**: the first to `matchTarget` title points wins.
+
+Title points per round: President +2, Vice President +1, Neutral 0, Vice Scum −1, Scum −2. Ties go to whoever was President more often, then to the better finish in the last round. After a match, playing again starts a rematch from zero (no card exchange in its first round).
+
 ## Turn timer
 If a human's timer runs out, the server passes for them, or plays their lowest card if they are leading. Disconnected players get a 5-second timer so the table never stalls.
 
@@ -43,4 +52,7 @@ If a human's timer runs out, the server passes for them, or plays their lowest c
 | `cardExchange` | `true` | Card exchange between rounds. |
 | `chooseExchangeCards` | `false` | The President and Vice President choose which cards to give back instead of giving their lowest automatically. |
 | `twoOfHeartsClears` | `true` | When `false`, the 2♥ is a normal 2. |
+| `goingOutClears` | `false` | Playing your last card clears the pile; the next player still in the round leads. |
+| `matchType` | `"endless"` | `"rounds"` or `"points"` for a match (see Matches). |
+| `matchTarget` | `0` | Rounds (2–20) or points (3–30) for a match. |
 | `turnSeconds` | `30` | 10–120 seconds per turn, or `0` for no timer. |

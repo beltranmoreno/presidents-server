@@ -3,7 +3,18 @@ const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
 const cors = require("cors");
+const { toNodeHandler } = require("better-auth/node");
 const GameController = require("./controllers/gameController");
+const { getPool } = require("./db/pool");
+const { migrate } = require("./db/schema");
+const { recordRound } = require("./db/stats");
+const { profilesFor } = require("./db/cosmetics");
+const { settleWeeks } = require("./db/weekly");
+const { emoteFor } = require("./models/cosmetics");
+const friendsDb = require("./db/friends");
+const { authOptions, authFeatures, createAuth, userFromToken } = require("./auth");
+const { createApi } = require("./api");
+const Presence = require("./presence");
 
 const ALLOWED_ORIGINS = [
   "http://localhost:3000",
@@ -13,6 +24,8 @@ const ALLOWED_ORIGINS = [
 
 const DISCONNECTED_TURN_MS = 5000; // Auto-act quickly for players who left
 const ABANDONED_GAME_MS = 10 * 60 * 1000; // Delete games with no humans connected
+const EMOTE_COOLDOWN_MS = 1500; // per player
+const SETTLE_WEEKS_MS = 60 * 60 * 1000; // award last week's medals (idempotent)
 
 const app = express();
 const server = http.createServer(app);
@@ -20,9 +33,82 @@ const io = new Server(server, {
   cors: { origin: ALLOWED_ORIGINS, methods: ["GET", "POST"] },
 });
 
-app.use(cors({ origin: ALLOWED_ORIGINS, methods: ["GET", "POST"] }));
+app.use(
+  cors({
+    origin: ALLOWED_ORIGINS,
+    methods: ["GET", "POST", "DELETE"],
+    // The bearer plugin returns the session token in this header after sign-in.
+    exposedHeaders: ["set-auth-token"],
+  })
+);
 app.use(express.static("public"));
-app.get("/health", (_req, res) => res.json({ ok: true }));
+app.get("/health", (_req, res) =>
+  res.json({ ok: true, accounts: !!auth, ...(auth ? authFeatures() : { google: false, passwordReset: false }) })
+);
+
+// ---------- Accounts (only when DATABASE_URL is set) ----------
+
+const pool = getPool();
+const authConfig = pool ? authOptions({ pool, trustedOrigins: ALLOWED_ORIGINS }) : null;
+const auth = authConfig ? createAuth(authConfig) : null;
+const presence = new Presence();
+
+// After an account is deleted: unlink it from running games (so its seat keeps
+// playing, uncredited) and from open sockets, and drop it from presence.
+function forgetUser(userId) {
+  for (const game of GameController.games.values()) {
+    for (const p of game.players) {
+      if (p.userId !== userId) continue;
+      p.userId = null;
+      p.cosmetics = null;
+      p.unlocks = null;
+      p.lastWeekRank = null;
+    }
+  }
+  for (const id of presence.socketsOf(userId)) {
+    const s = io.sockets.sockets.get(id);
+    if (s) s.data.user = null;
+    presence.remove(userId, id);
+  }
+}
+
+// Load what the table shows about a seat's account: level, frame, card back and
+// last week's medal. Rebroadcasts the game once loaded.
+function loadSeatProfile(game, player) {
+  const userId = player.userId;
+  if (!pool || !userId) return;
+  profilesFor(pool, [userId])
+    .then((profiles) => {
+      const prof = profiles[userId];
+      if (player.userId !== userId || !prof) return;
+      player.level = prof.level;
+      player.cosmetics = { cardBack: prof.cosmetics.cardBack, frame: prof.cosmetics.frame };
+      player.lastWeekRank = prof.badges.lastWeekRank;
+      player.unlocks = prof.ctx; // { level, bestWeekly }, for emotes
+      broadcastState(game);
+    })
+    .catch((err) => console.error("loading a seat's profile failed:", err));
+}
+
+// A user changed what they have equipped: update their seats in running games.
+function refreshUser(userId) {
+  for (const game of GameController.games.values()) {
+    for (const p of game.players) if (p.userId === userId) loadSeatProfile(game, p);
+  }
+}
+
+// Send an event to every open socket of a user.
+function notify(userId, event, payload) {
+  for (const id of presence.socketsOf(userId)) io.to(id).emit(event, payload);
+}
+
+if (auth) {
+  // Better Auth parses its own bodies, so it's mounted before any JSON parser.
+  app.all("/api/auth/*", toNodeHandler(auth));
+  app.use("/api", createApi({ pool, auth, presence, notify, onUserDeleted: forgetUser, onProfileChanged: refreshUser }));
+} else {
+  app.use("/api", (_req, res) => res.status(503).json({ error: "Accounts are not enabled on this server." }));
+}
 
 const turnTimers = new Map(); // gameCode -> timeout handle
 const cleanupTimers = new Map(); // gameCode -> timeout handle
@@ -65,7 +151,18 @@ function eventsFor(game, result) {
     events.push({
       type: "clear",
       playerId: who && who.id,
+      cards: result.played.map((c) => ({ rank: c.rank, suit: c.suit })),
       message: `${who ? who.name : "Someone"} played the 2♥ and cleared the trick!`,
+    });
+  }
+  if (result.outCleared && result.trickWinner) {
+    const out = result.trickWinner; // the player who went out
+    const leader = game.trick && game.trick.getCurrentPlayer();
+    events.push({
+      type: "clear",
+      playerId: out.id,
+      cards: (result.played || []).map((c) => ({ rank: c.rank, suit: c.suit })),
+      message: `${out.name} went out and cleared the pile.${leader ? ` ${leader.name} leads.` : ""}`,
     });
   }
   if (result.skippedPlayer) {
@@ -82,7 +179,7 @@ function eventsFor(game, result) {
       message: `${f.name} is out: ${f.title}!`,
     });
   }
-  if (result.trickWinner && !result.cleared && result.action !== "round_end") {
+  if (result.trickWinner && !result.cleared && !result.outCleared && result.action !== "round_end") {
     const leader = game.trick && game.trick.getCurrentPlayer();
     const winner = result.trickWinner;
     events.push({
@@ -95,7 +192,12 @@ function eventsFor(game, result) {
     });
   }
   if (result.action === "round_end") {
-    events.push({ type: "round_end", message: "The round is over!" });
+    const m = game.matchResult;
+    events.push(
+      m
+        ? { type: "match_end", playerId: m.winnerId, message: `${m.winnerName} wins the match after ${m.rounds} rounds!` }
+        : { type: "round_end", message: "The round is over!" }
+    );
   }
   return events;
 }
@@ -105,6 +207,33 @@ function afterChange(game, result) {
   scheduleTurn(game);
   broadcastState(game);
   if (result) eventsFor(game, result).forEach((e) => emitEvent(game, e));
+  if (pool && result && result.action === "round_end") {
+    recordRound(pool, game)
+      .then((awards) => {
+        // Tell each player what they earned (the results screen shows it, and levels up).
+        for (const a of awards) {
+          const p = game.getPlayer(a.playerId);
+          if (!p) continue;
+          p.level = a.after.level;
+          if (p.unlocks) p.unlocks = { ...p.unlocks, level: a.after.level };
+          if (p.socketId) {
+            io.to(p.socketId).emit("xpAwarded", { xp: a.xp, breakdown: a.breakdown, before: a.before, after: a.after });
+          }
+          if (a.after.level > a.before.level) {
+            emitEvent(game, { type: "level_up", message: `${p.name} reached level ${a.after.level}!`, playerId: p.id });
+          }
+        }
+        if (awards.length) broadcastState(game);
+      })
+      .catch((err) => console.error(`[${game.code}] saving round failed:`, err));
+  }
+}
+
+// "Round 3", "Round 3 of 5", or "Match 2 · Round 1".
+function roundLabel(game) {
+  const { matchType, matchTarget } = game.options;
+  const round = matchType === "rounds" ? `Round ${game.round} of ${matchTarget}` : `Round ${game.round}`;
+  return game.matchNumber > 1 ? `Match ${game.matchNumber} · ${round}` : round;
 }
 
 function announceRoundStart(game) {
@@ -112,7 +241,7 @@ function announceRoundStart(game) {
     const choosers = game.pendingExchanges().map((e) => `${e.to.name} (${e.to.title})`);
     emitEvent(game, {
       type: "exchange_start",
-      message: `Round ${game.round}: card exchange. Waiting for ${choosers.join(" and ")} to choose cards to give back.`,
+      message: `${roundLabel(game)}: card exchange. Waiting for ${choosers.join(" and ")} to choose cards to give back.`,
     });
     return;
   }
@@ -120,7 +249,7 @@ function announceRoundStart(game) {
   const reason = game.round === 1 ? "has the 3♣" : "is the Scum";
   emitEvent(game, {
     type: "round_start",
-    message: `Round ${game.round}: ${leader.name} ${reason} and leads.`,
+    message: `${roundLabel(game)}: ${leader.name} ${reason} and leads.`,
   });
 }
 
@@ -225,13 +354,17 @@ function attach(socket, game, player) {
   if (player.socketId && player.socketId !== socket.id) {
     const old = io.sockets.sockets.get(player.socketId);
     if (old) {
-      old.data = {};
+      old.data = { user: old.data.user };
       old.leave(game.code);
     }
   }
   player.socketId = socket.id;
   player.connected = true;
-  socket.data = { gameCode: game.code, playerId: player.id };
+  // Results of this seat count towards the signed-in user's stats.
+  if (!player.userId && socket.data.user) player.userId = socket.data.user.id;
+  // Show the player's level, frame and card back at the table.
+  if (player.userId && !player.level) loadSeatProfile(game, player);
+  socket.data = { user: socket.data.user, gameCode: game.code, playerId: player.id };
   socket.join(game.code);
   checkAbandoned(game);
 }
@@ -245,7 +378,51 @@ function seat(socket) {
   return { game, player };
 }
 
+// Who is behind this socket (null for clients without a session).
+io.use(async (socket, next) => {
+  socket.data = { user: await userFromToken(auth, socket.handshake.auth && socket.handshake.auth.token) };
+  next();
+});
+
+// Tell a user's online friends when they come online or go offline.
+async function announcePresence(userId, online) {
+  try {
+    for (const id of await friendsDb.friendIds(pool, userId)) notify(id, "presence", { userId, online });
+  } catch (err) {
+    console.error("presence update failed:", err);
+  }
+}
+
 io.on("connection", (socket) => {
+  const user = socket.data.user;
+  if (user && presence.add(user.id, socket.id) && !user.isGuest) announcePresence(user.id, true);
+  socket.on("disconnect", () => {
+    if (user && presence.remove(user.id, socket.id) && !user.isGuest) announcePresence(user.id, false);
+  });
+
+  // Invite an online friend to the game this socket is waiting in.
+  socket.on("inviteFriend", async ({ userId } = {}, cb) => {
+    cb = reply(cb);
+    try {
+      const s = seat(socket);
+      const user = socket.data.user; // cleared if the account was deleted
+      if (!user || user.isGuest) return cb({ error: "Create an account to invite friends." });
+      if (!s) return cb({ error: "You are not in a game." });
+      if (s.game.phase !== "waiting" || s.game.isFull) return cb({ error: "This game has no open seats." });
+      if (!(await friendsDb.areFriends(pool, user.id, userId))) return cb({ error: "You can only invite friends." });
+      if (!presence.isOnline(userId)) return cb({ error: "They're offline right now." });
+      notify(userId, "gameInvite", {
+        from: { id: user.id, name: user.name, username: user.username },
+        gameCode: s.game.code,
+        seatsLeft: s.game.numPlayers - s.game.players.length,
+      });
+      cb({ success: true });
+    } catch (err) {
+      console.error("inviteFriend failed:", err);
+      cb({ error: "Could not send the invite." });
+    }
+  });
+
   socket.on("createGame", (payload = {}, cb) => {
     cb = reply(cb);
     try {
@@ -335,6 +512,20 @@ io.on("connection", (socket) => {
     afterChange(s.game, { ...result, actor: s.player });
   });
 
+  // Quick reactions at the table. Which ones you can send depends on your level.
+  socket.on("emote", ({ id } = {}, cb) => {
+    cb = reply(cb);
+    const s = seat(socket);
+    if (!s) return cb({ error: "You are not in a game." });
+    const emote = emoteFor(id, s.player.unlocks || { level: s.player.level || 1 });
+    if (!emote) return cb({ error: "You haven't unlocked that one yet." });
+    const now = Date.now();
+    if (now - (s.player.lastEmoteAt || 0) < EMOTE_COOLDOWN_MS) return cb({ error: "Slow down a little." });
+    s.player.lastEmoteAt = now;
+    io.to(s.game.code).emit("emote", { playerId: s.player.id, id: emote.id });
+    cb({ success: true });
+  });
+
   socket.on("playAgain", (_payload, cb) => {
     cb = reply(cb);
     const s = seat(socket);
@@ -361,6 +552,23 @@ io.on("connection", (socket) => {
 });
 
 const PORT = process.env.PORT || 4000;
-server.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
+
+async function start() {
+  if (pool) {
+    await migrate(pool, authConfig);
+    console.log("Accounts enabled (database ready).");
+    const settle = () => settleWeeks(pool).catch((err) => console.error("settling weekly awards failed:", err));
+    await settle();
+    setInterval(settle, SETTLE_WEEKS_MS).unref();
+  } else {
+    console.log("DATABASE_URL not set: accounts, stats and friends are disabled.");
+  }
+  server.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+  });
+}
+
+start().catch((err) => {
+  console.error("Failed to start:", err);
+  process.exit(1);
 });

@@ -5,18 +5,23 @@
   "main": "server.js",
   "scripts": {
     "test": "node --test",
-    "start": "node server.js",
-    "dev": "nodemon server.js"
+    "start": "node --env-file-if-exists=.env server.js",
+    "dev": "nodemon --exec \"node --env-file-if-exists=.env\" server.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "better-auth": "1.7",
     "cors": "^2.8.5",
     "express": "^4.21.0",
+    "pg": "^8.23.1",
     "socket.io": "^4.7.5"
   },
   "devDependencies": {
     "nodemon": "^3.1.4"
+  },
+  "engines": {
+    "node": ">=22.12"
   }
 }

@@ -282,6 +282,160 @@ test("controller: bots cannot fill every seat; duplicate names get a suffix", ()
   controller.deleteGame(game.code);
 });
 
+test("going out clears the pile when the house rule is on; the next player still in leads", () => {
+  const { t, a, b, c } = setup(
+    [
+      [["6"], ["9"]],
+      [["Ace"]],
+      [["King"], ["3"]],
+    ],
+    { goingOutClears: true }
+  );
+  t.playCards(a, [C("9")]);
+  const r = t.playCards(b, [C("Ace")]);
+  assert.equal(r.outCleared, true);
+  assert.equal(r.finishedPlayers[0].title, "President");
+  assert.equal(r.trickWinner, b);
+  assert.ok(t.isLeading(), "the pile is cleared");
+  assert.equal(t.getCurrentPlayer(), c, "next player still in leads");
+  assert.equal(c.hand.length, 2, "nobody got to answer the last card");
+});
+
+test("going out does not clear the pile by default", () => {
+  const { t, a, b, c } = setup([
+    [["6"], ["9"]],
+    [["Ace"]],
+    [["King"], ["3"]],
+  ]);
+  t.playCards(a, [C("9")]);
+  const r = t.playCards(b, [C("Ace")]);
+  assert.ok(!r.outCleared);
+  assert.equal(t.isLeading(), false);
+  assert.equal(t.getCurrentPlayer(), c, "the others still answer");
+});
+
+test("with going out clears, a matching last card does not skip anyone first", () => {
+  const { t, a, b, c } = setup(
+    [
+      [["9", "Spades"], ["4"]],
+      [["9", "Hearts"]],
+      [["King"], ["3"]],
+    ],
+    { goingOutClears: true }
+  );
+  t.playCards(a, [C("9", "Spades")]);
+  const r = t.playCards(b, [C("9", "Hearts")]);
+  assert.equal(r.skippedPlayer, null);
+  assert.equal(t.getCurrentPlayer(), c);
+  assert.ok(t.isLeading());
+});
+
+test("going out with the 2 of Hearts reports a 2-of-Hearts clear, not a going-out clear", () => {
+  const { t, a, b, c } = setup(
+    [
+      [["Ace", "Clubs"], ["4"]],
+      [["2", "Hearts"]],
+      [["King"], ["3"]],
+    ],
+    { goingOutClears: true }
+  );
+  t.playCards(a, [C("Ace", "Clubs")]);
+  const r = t.playCards(b, [C("2", "Hearts")]);
+  assert.equal(r.cleared, true);
+  assert.equal(r.outCleared, false);
+  assert.equal(t.getCurrentPlayer(), c);
+});
+
+test("sanitizeOptions keeps goingOutClears only as a boolean", () => {
+  const { sanitizeOptions } = require("../models/rules");
+  assert.equal(sanitizeOptions({}).goingOutClears, false);
+  assert.equal(sanitizeOptions({ goingOutClears: true }).goingOutClears, true);
+  assert.equal(sanitizeOptions({ goingOutClears: "yes" }).goingOutClears, false);
+});
+
+// Play a whole round with bots taking every turn.
+function playRoundWithBots(game) {
+  game.startRound();
+  let steps = 0;
+  while (game.phase === "playing") {
+    assert.ok(controller.actForCurrentPlayer(game).success);
+    assert.ok(++steps < 2000);
+  }
+}
+
+function botTable(n, options) {
+  const game = new Game("MATCH", n, options);
+  for (let i = 0; i < n; i++) game.players.push(new BotPlayer(`b${i}`, `B${i}`, "easy"));
+  return game;
+}
+
+test("a rounds match ends after the chosen number of rounds, with a winner on top", () => {
+  const game = botTable(3, { matchType: "rounds", matchTarget: 3 });
+  playRoundWithBots(game);
+  playRoundWithBots(game);
+  assert.equal(game.matchResult, null);
+  assert.equal(game.stateFor("b0").match.over, false);
+  playRoundWithBots(game);
+  const m = game.matchResult;
+  assert.ok(m);
+  assert.equal(m.rounds, 3);
+  assert.equal(m.standings[0].id, m.winnerId);
+  for (let i = 1; i < m.standings.length; i++) {
+    assert.ok(m.standings[i - 1].points >= m.standings[i].points, "sorted by points");
+  }
+  const state = game.stateFor("b0");
+  assert.equal(state.match.over, true);
+  assert.equal(state.match.winnerId, m.winnerId);
+});
+
+test("a points match ends as soon as someone reaches the target", () => {
+  const game = botTable(2, { matchType: "points", matchTarget: 4 });
+  // Two players: President +2, Scum -2, so someone gets to 4 within a few rounds.
+  let rounds = 0;
+  while (!game.matchResult) {
+    playRoundWithBots(game);
+    assert.ok(++rounds < 100);
+  }
+  const [first, second] = game.matchResult.standings;
+  assert.ok(first.points >= 4, "the winner reached the target");
+  assert.ok(second.points < 4, "with two players only one can reach it (+2 / -2 per round)");
+  assert.equal(game.matchResult.rounds, rounds);
+});
+
+test("voting after a match starts a rematch from zero", () => {
+  const game = botTable(2, { matchType: "rounds", matchTarget: 2 });
+  game.players.push(Object.assign(new Player("h", "Human"), { connected: true }));
+  game.numPlayers = 3;
+  playRoundWithBots(game);
+  // The human's turns are played by the server too (timeouts) in this helper.
+  playRoundWithBots(game);
+  assert.ok(game.matchResult);
+  assert.equal(controller.votePlayAgain(game, game.getPlayer("h")), true);
+  assert.equal(game.matchResult, null);
+  assert.equal(game.matchNumber, 2);
+  assert.equal(game.round, 1);
+  assert.deepEqual(game.leaderboard, {});
+  assert.equal(game.phase, "playing", "no card exchange in a new match's first round");
+});
+
+test("endless games never end a match", () => {
+  const game = botTable(2, {});
+  for (let i = 0; i < 4; i++) playRoundWithBots(game);
+  assert.equal(game.matchResult, null);
+  assert.equal(game.stateFor("b0").match, null);
+});
+
+test("sanitizeOptions keeps match settings within limits", () => {
+  const { sanitizeOptions } = require("../models/rules");
+  assert.deepEqual(
+    [sanitizeOptions({ matchType: "rounds", matchTarget: 5 }).matchType, sanitizeOptions({ matchType: "rounds", matchTarget: 5 }).matchTarget],
+    ["rounds", 5]
+  );
+  assert.equal(sanitizeOptions({ matchType: "rounds", matchTarget: 999 }).matchTarget, 20);
+  assert.equal(sanitizeOptions({ matchType: "points", matchTarget: 1 }).matchTarget, 3);
+  assert.equal(sanitizeOptions({ matchType: "forever", matchTarget: 5 }).matchType, "endless");
+});
+
 // Play many full rounds with bots only, using every rule combination, and check
 // the game always finishes and no cards are lost or duplicated.
 test("simulated bot games always finish cleanly", () => {
@@ -298,6 +452,8 @@ test("simulated bot games always finish cleanly", () => {
             allowReentryAfterPass: reentry,
             matchSkips,
             twoOfHeartsClears: two,
+            // Alternate the going-out rule so both paths get played.
+            goingOutClears: (players + Number(reentry) + Number(matchSkips) + Number(two)) % 2 === 0,
           });
           for (let i = 0; i < players; i++) {
             game.players.push(new BotPlayer(`b${i}`, `B${i}`, difficulties[i % 3]));
