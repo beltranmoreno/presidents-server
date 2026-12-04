@@ -9,6 +9,8 @@
 //   +25  for your first round of the day (UTC)
 //   +5   when a friend is at the table
 //   +8   per round of the match for winning a match (rounds / points modes), up to +100
+//   +15  for staying to the end of a match
+// Leaving in the middle of a round earns nothing for it (see db/stats.js).
 // So beating stronger opponents pays most, and easy bots can't be farmed for much.
 
 const XP = {
@@ -22,6 +24,7 @@ const XP = {
   friend: 5,
   matchWinPerRound: 8,
   matchWinMax: 100,
+  matchFinish: 15,
 };
 
 const BEAT_LABEL = {
@@ -41,9 +44,19 @@ const opponentKind = (p) => (p && p.isBot ? (XP.beat[p.difficulty] ? p.difficult
     presidentStreak: President rounds in a row including this one (0 if not President)
     firstOfDay, withFriend: booleans
     matchWonAfter: rounds in the match this round won (0 if it didn't end a match they won)
+    matchFinished: this round ended a match they stayed in to the end
   Returns { xp, breakdown: [{ label, xp }] }.
 */
-function roundXp({ position, title, below, presidentStreak = 0, firstOfDay = false, withFriend = false, matchWonAfter = 0 }) {
+function roundXp({
+  position,
+  title,
+  below,
+  presidentStreak = 0,
+  firstOfDay = false,
+  withFriend = false,
+  matchWonAfter = 0,
+  matchFinished = false,
+}) {
   const breakdown = [{ label: "Round played", xp: XP.round }];
 
   const counts = {};
@@ -67,6 +80,7 @@ function roundXp({ position, title, below, presidentStreak = 0, firstOfDay = fal
   if (XP.placement[title]) breakdown.push({ label: title, xp: XP.placement[title] });
   if (firstOfDay) breakdown.push({ label: "First round today", xp: XP.firstOfDay });
   if (withFriend) breakdown.push({ label: "Played with a friend", xp: XP.friend });
+  if (matchFinished) breakdown.push({ label: "Finished the match", xp: XP.matchFinish });
   if (matchWonAfter > 0) {
     breakdown.push({ label: "Won the match", xp: Math.min(XP.matchWinMax, matchWonAfter * XP.matchWinPerRound) });
   }

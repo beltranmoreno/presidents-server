@@ -1,7 +1,7 @@
 // db/cosmetics.js
 // What players have equipped, and everything needed to show them at a table.
 const { resolveCosmetics } = require("../models/cosmetics");
-const { progressFor } = require("./stats");
+const { completionFor, progressFor } = require("./stats");
 const { badgesFor } = require("./weekly");
 
 // Per user: { level, progress, badges, cosmetics }. cosmetics only holds items
@@ -9,10 +9,11 @@ const { badgesFor } = require("./weekly");
 async function profilesFor(pool, userIds) {
   const ids = [...new Set(userIds)].filter(Boolean);
   if (!ids.length) return {};
-  const [progress, badges, saved] = await Promise.all([
+  const [progress, badges, saved, completion] = await Promise.all([
     progressFor(pool, ids),
     badgesFor(pool, ids),
     pool.query("SELECT user_id, card_back, felt, frame FROM user_cosmetic WHERE user_id = ANY($1)", [ids]),
+    completionFor(pool, ids),
   ]);
   const savedBy = Object.fromEntries(
     saved.rows.map((r) => [r.user_id, { cardBack: r.card_back, felt: r.felt, frame: r.frame }])
@@ -22,7 +23,14 @@ async function profilesFor(pool, userIds) {
       const ctx = { level: progress[id].level, bestWeekly: badges[id].best };
       return [
         id,
-        { level: progress[id].level, progress: progress[id], badges: badges[id], cosmetics: resolveCosmetics(savedBy[id], ctx), ctx },
+        {
+          level: progress[id].level,
+          progress: progress[id],
+          badges: badges[id],
+          cosmetics: resolveCosmetics(savedBy[id], ctx),
+          completion: completion[id],
+          ctx,
+        },
       ];
     })
   );

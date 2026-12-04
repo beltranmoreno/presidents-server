@@ -29,6 +29,7 @@ class Game {
     this.turnDeadline = null; // ms timestamp, set by the server's turn scheduler
     this.matchNumber = 1; // goes up with every rematch
     this.matchResult = null; // set when a match (rounds / points) ends
+    this.startsAt = null; // when the full table's first round is dealt (ms)
   }
 
   get isMatch() {
@@ -47,9 +48,22 @@ class Game {
         presidents: e.results.filter((t) => t === "President").length,
         rounds: e.results.length,
         lastPosition: lastPos[id] || 99,
+        // Left during this match: can't win it, listed last.
+        forfeited: this.hasForfeited(id),
       }))
-      .sort((a, b) => b.points - a.points || b.presidents - a.presidents || a.lastPosition - b.lastPosition)
+      .sort(
+        (a, b) =>
+          a.forfeited - b.forfeited ||
+          b.points - a.points ||
+          b.presidents - a.presidents ||
+          a.lastPosition - b.lastPosition
+      )
       .map((s, i) => ({ ...s, rank: i + 1 }));
+  }
+
+  hasForfeited(playerId) {
+    const p = this.getPlayer(playerId);
+    return !!p && this.isMatch && p.matchForfeit === this.matchNumber;
   }
 
   // After a round: has the match been decided?
@@ -88,7 +102,11 @@ class Game {
   }
 
   startRound() {
-    for (const p of this.players) p.hand = [];
+    for (const p of this.players) {
+      p.hand = [];
+      // Players who came back after leaving take their seat back from the bot.
+      if (p.standIn && p.connected) p.standIn = false;
+    }
 
     const deck = new Deck();
     deck.shuffle();
@@ -111,7 +129,7 @@ class Game {
       // Bots (and the automatic mode) choose right away.
       for (const e of this.pendingExchanges()) {
         const high = this.getPlayer(e.to.id);
-        if (!this.options.chooseExchangeCards || high.isBot) {
+        if (!this.options.chooseExchangeCards || high.isBot || high.standIn) {
           this.chooseExchangeCards(high, this.lowestCards(high, e.count));
         }
       }
@@ -263,6 +281,8 @@ class Game {
       gameCode: this.code,
       phase: this.phase,
       gameStarted: this.phase !== "waiting",
+      // ms until the first round is dealt, once every seat is taken.
+      startsIn: this.phase === "waiting" && this.startsAt ? Math.max(0, this.startsAt - Date.now()) : null,
       round: this.round,
       options: this.options,
       match: this.isMatch

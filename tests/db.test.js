@@ -28,6 +28,7 @@ function fakeGame(results, round = 1) {
     options: {},
     players,
     getPlayer: (id) => players.find((p) => p.id === id),
+    hasForfeited: (id) => !!players.find((p) => p.id === id).matchForfeit,
     finishedPlayers: results.map(([id, , title], i) => ({ id, name: id, position: i + 1, title })),
   };
 }
@@ -39,7 +40,7 @@ test.before(async () => {
   const { authOptions } = require("../auth");
   const { migrate } = require("../db/schema");
   await migrate(pool, authOptions({ pool, trustedOrigins: [] }));
-  await pool.query(`TRUNCATE round_result, game_record, friendship, user_cosmetic, weekly_award, weekly_settled, session, account, verification, "user" CASCADE`);
+  await pool.query(`TRUNCATE round_result, game_leave, game_record, friendship, user_cosmetic, weekly_award, weekly_settled, session, account, verification, "user" CASCADE`);
   db = {
     stats: require("../db/stats"),
     friends: require("../db/friends"),
@@ -197,6 +198,51 @@ test("the round that ends a match pays the winner and records them", { skip }, a
   const s = await db.stats.statsFor(pool, ["u1", "u2"]);
   assert.equal(s.u1.matchesWon, 1);
   assert.equal(s.u2.matchesWon, 0);
+});
+
+test("leaving: the round counts as Scum with no XP; completion rate after 5 games", { skip }, async () => {
+  await addUser("u7", "Gil");
+  await addUser("u8", "Hal");
+  // Gil leaves round 1 of a game while President-bound; Hal stays.
+  const game = fakeGame([["p7", "u7", "President"], ["p8", "u8", "Scum"]]);
+  Object.assign(game.players[0], { leftRound: 1, leaveUnrecorded: true });
+  const awards = await db.stats.recordRound(pool, game);
+  assert.ok(!awards.some((a) => a.userId === "u7"), "no award for the leaver");
+  assert.ok(awards.some((a) => a.userId === "u8"));
+  const { rows } = await pool.query(
+    "SELECT title, points, xp, left_game FROM round_result WHERE game_id = $1 AND user_id = 'u7'",
+    [game.dbId]
+  );
+  assert.deepEqual(rows[0], { title: "Scum", points: 0, xp: 0, left_game: true });
+  assert.equal(game.players[0].leaveUnrecorded, false);
+
+  // Too few games for a rate yet.
+  assert.equal((await db.stats.statsFor(pool, ["u7"])).u7.completion, null);
+  for (let i = 0; i < 4; i++) {
+    await db.stats.recordRound(pool, fakeGame([["p7", "u7", "Neutral"], ["p8", "u8", "Scum"]]));
+  }
+  const c = (await db.stats.completionFor(pool, ["u7", "u8"]));
+  assert.deepEqual(c.u7, { rate: 80, games: 5, left: 1 });
+  assert.deepEqual(c.u8, { rate: 100, games: 5, left: 0 });
+
+  // A match forfeit between rounds of a game that already has a record.
+  const later = fakeGame([["p8", "u8", "Neutral"], ["p7", "u7", "Scum"]]);
+  await db.stats.recordRound(pool, later);
+  const hal = Object.assign(later.players[0], { leaveUnrecorded: true });
+  await db.stats.recordLeave(pool, later, hal);
+  await db.stats.recordLeave(pool, later, hal); // once only
+  assert.deepEqual((await db.stats.completionFor(pool, ["u8"])).u8, { rate: 83, games: 6, left: 1 });
+});
+
+test("staying to the end of a match pays a bonus; forfeiting it doesn't", { skip }, async () => {
+  const game = fakeGame([["p1", "u1", "President"], ["p2", "u2", "Scum"], ["p3", "u3", "Neutral"]], 2);
+  game.players[2].matchForfeit = 1;
+  game.matchResult = { winnerId: "p1", winnerName: "p1", rounds: 2, standings: [] };
+  const awards = await db.stats.recordRound(pool, game);
+  const finished = (u) => awards.find((a) => a.userId === u).breakdown.some((b) => b.label === "Finished the match");
+  assert.equal(finished("u1"), true);
+  assert.equal(finished("u2"), true);
+  assert.equal(finished("u3"), false);
 });
 
 test("finished weeks award medals to their top 3, once", { skip }, async () => {

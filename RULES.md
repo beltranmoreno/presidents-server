@@ -41,7 +41,16 @@ The game creator picks the length (`matchType` / `matchTarget` options):
 Title points per round: President +2, Vice President +1, Neutral 0, Vice Scum −1, Scum −2. Ties go to whoever was President more often, then to the better finish in the last round. After a match, playing again starts a rematch from zero (no card exchange in its first round).
 
 ## Turn timer
-If a human's timer runs out, the server passes for them, or plays their lowest card if they are leading. Disconnected players get a 5-second timer so the table never stalls.
+If a human's timer runs out, the server passes for them, or plays their lowest card if they are leading. Disconnected players get a 2-second timer so the table never stalls.
+
+## Leaving a game
+- **Dropped connection:** the seat is held for 60 seconds while the server plays the player's turns quickly. Coming back in time costs nothing.
+- **Leaving** (the Leave button, or not coming back in time): a medium bot takes the seat. Leaving before the first deal just frees the seat.
+- **Mid-round:** the round is recorded as Scum with 0 points and no XP (which also ends a President streak). In the game itself the bot plays the hand out, so titles and the card exchange follow the actual finish.
+- **Mid-match:** the match is forfeited: the player is listed last and can't win it. Everyone who stays to the end earns "Finished the match" XP.
+- Leaving between rounds of an endless game, or after going out, costs nothing.
+- **Coming back:** with the game link (same account, guests included) or a reload; the player takes the seat back from the next deal.
+- **Completion rate:** games stayed in to the end / games played, shown after 5 games. Below 80% the table shows a warning.
 
 ## House rules (`options` on `createGame`)
 

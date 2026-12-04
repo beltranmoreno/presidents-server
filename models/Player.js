@@ -9,6 +9,11 @@ class Player {
     this.isBot = false;
     this.socketId = null;
     this.connected = false;
+    // Leaving mid-game (see GameController.leave):
+    this.standIn = false; // a bot plays this seat until they come back (from the next round)
+    this.graceUntil = null; // dropped mid-game: ms time their seat goes to a bot
+    this.leftRound = null; // the round they left in the middle of (recorded as Scum, no XP)
+    this.matchForfeit = null; // the match number they forfeited by leaving
   }
 
   receiveCard(card) {
@@ -44,6 +49,11 @@ class Player {
       cardBack: (this.cosmetics && this.cosmetics.cardBack) || null,
       frame: (this.cosmetics && this.cosmetics.frame) || null,
       lastWeekRank: this.lastWeekRank || null, // 1–3 if they made last week's podium
+      standIn: !!this.standIn, // a bot is playing for them
+      // ms until a bot takes the seat of a player who dropped mid-game.
+      graceLeft: this.graceUntil ? Math.max(0, this.graceUntil - Date.now()) : null,
+      // { rate: % of games finished, games } once they've played a few (accounts only).
+      completion: this.completion || null,
     };
   }
 }

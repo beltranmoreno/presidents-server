@@ -7,7 +7,7 @@ const { toNodeHandler } = require("better-auth/node");
 const GameController = require("./controllers/gameController");
 const { getPool } = require("./db/pool");
 const { migrate } = require("./db/schema");
-const { recordRound } = require("./db/stats");
+const { recordRound, recordLeave } = require("./db/stats");
 const { profilesFor } = require("./db/cosmetics");
 const { settleWeeks } = require("./db/weekly");
 const { emoteFor } = require("./models/cosmetics");
@@ -22,7 +22,9 @@ const ALLOWED_ORIGINS = [
   ...(process.env.CLIENT_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean),
 ];
 
-const DISCONNECTED_TURN_MS = 5000; // Auto-act quickly for players who left
+const DISCONNECTED_TURN_MS = 2000; // Auto-act quickly for players who dropped
+const STAND_IN_ERROR = "A bot is playing for you this round. You'll take your seat back next round.";
+const GRACE_MS = 60 * 1000; // A dropped player has this long to come back before a bot takes their seat
 const ABANDONED_GAME_MS = 10 * 60 * 1000; // Delete games with no humans connected
 const EMOTE_COOLDOWN_MS = 1500; // per player
 const SETTLE_WEEKS_MS = 60 * 60 * 1000; // award last week's medals (idempotent)
@@ -84,6 +86,7 @@ function loadSeatProfile(game, player) {
       player.level = prof.level;
       player.cosmetics = { cardBack: prof.cosmetics.cardBack, frame: prof.cosmetics.frame };
       player.lastWeekRank = prof.badges.lastWeekRank;
+      player.completion = prof.completion;
       player.unlocks = prof.ctx; // { level, bestWeekly }, for emotes
       broadcastState(game);
     })
@@ -111,6 +114,7 @@ if (auth) {
 }
 
 const turnTimers = new Map(); // gameCode -> timeout handle
+const graceTimers = new Map(); // playerId -> timeout handle
 const cleanupTimers = new Map(); // gameCode -> timeout handle
 
 const reply = (cb) => (typeof cb === "function" ? cb : () => {});
@@ -139,7 +143,8 @@ const cardLabel = (cards) => {
 function eventsFor(game, result) {
   const events = [];
   const actor = result.actor;
-  if (result.timedOut && actor) {
+  // Only for players at the table: a dropped player's quick moves aren't news.
+  if (result.timedOut && actor && actor.connected) {
     events.push({
       type: "timeout",
       playerId: actor.id,
@@ -253,6 +258,16 @@ function announceRoundStart(game) {
   });
 }
 
+// A full table: deal the first round once the countdown is over.
+function scheduleStart(game) {
+  if (!game.startsAt || game.phase !== "waiting") return;
+  setTimeout(() => {
+    if (!GameController.startIfReady(game)) return;
+    announceRoundStart(game);
+    afterChange(game);
+  }, Math.max(0, game.startsAt - Date.now()));
+}
+
 // ---------- Turn scheduling (bots + turn timer) ----------
 
 function clearTurnTimer(game) {
@@ -294,6 +309,8 @@ function scheduleTurn(game) {
   let delay;
   if (current.isBot) {
     delay = current.thinkTime(game.trick);
+  } else if (current.standIn) {
+    delay = GameController.standInBrain(current).thinkTime(game.trick);
   } else if (!current.connected) {
     delay = DISCONNECTED_TURN_MS;
     game.turnDeadline = Date.now() + delay;
@@ -322,6 +339,53 @@ function scheduleTurn(game) {
     }
   }, delay);
   turnTimers.set(game.code, handle);
+}
+
+// ---------- Leaving mid-game ----------
+
+const midGame = (game) => game.phase !== "waiting";
+
+function clearGrace(player) {
+  const t = graceTimers.get(player.id);
+  if (t) clearTimeout(t);
+  graceTimers.delete(player.id);
+  player.graceUntil = null;
+}
+
+// A player dropped mid-game: hold their seat for GRACE_MS, then a bot takes it.
+function startGrace(game, player) {
+  if (!midGame(game) || player.standIn || graceTimers.has(player.id)) return;
+  player.graceUntil = Date.now() + GRACE_MS;
+  graceTimers.set(
+    player.id,
+    setTimeout(() => {
+      graceTimers.delete(player.id);
+      player.graceUntil = null;
+      if (GameController.getGame(game.code) !== game || player.connected) return;
+      leave(game, player, "dropped");
+    }, GRACE_MS)
+  );
+}
+
+// A player leaves (how: "left" pressed Leave, "dropped" didn't come back in time).
+function leave(game, player, how) {
+  clearGrace(player);
+  const result = GameController.leave(game, player);
+  if (result.already) return;
+  if (result.removed) {
+    broadcastState(game);
+    return;
+  }
+  if (pool) recordLeave(pool, game, player).catch((err) => console.error(`[${game.code}] saving a leave failed:`, err));
+  const why = how === "dropped" ? "lost connection" : "left";
+  emitEvent(game, {
+    type: "player_left",
+    playerId: player.id,
+    message: `${player.name} ${why}. A bot took their seat${result.matchForfeit ? " and they forfeit the match" : ""}.`,
+  });
+  if (result.exchangeDone) announceRoundStart(game);
+  afterChange(game);
+  checkAbandoned(game);
 }
 
 // ---------- Cleanup of abandoned games ----------
@@ -436,8 +500,8 @@ io.on("connection", (socket) => {
       const { game, player } = joined;
       attach(socket, game, player);
       cb({ success: true, gameCode: game.code, playerId: player.id });
-      if (game.phase === "playing") announceRoundStart(game);
       afterChange(game);
+      scheduleStart(game);
     } catch (err) {
       console.error("createGame failed:", err);
       cb({ error: "Could not create the game." });
@@ -447,13 +511,34 @@ io.on("connection", (socket) => {
   socket.on("joinGame", ({ name, gameCode } = {}, cb) => {
     cb = reply(cb);
     try {
+      // Coming back to a game you left (same account, guests included): your old seat.
+      const existing = GameController.getGame(gameCode);
+      const me = socket.data.user;
+      const old =
+        existing && me && existing.phase !== "waiting"
+          ? existing.players.find((p) => !p.isBot && p.userId === me.id && !p.connected)
+          : null;
+      if (old) {
+        clearGrace(old);
+        attach(socket, existing, old);
+        cb({ success: true, gameCode: existing.code, playerId: old.id });
+        if (old.standIn) {
+          emitEvent(existing, {
+            type: "player_back",
+            playerId: old.id,
+            message: `${old.name} is back and takes their seat from the next round.`,
+          });
+        }
+        afterChange(existing);
+        return;
+      }
       const joined = GameController.joinGame(gameCode, name);
       if (!joined.success) return cb({ error: joined.error });
       const { game, player } = joined;
       attach(socket, game, player);
       cb({ success: true, gameCode: game.code, playerId: player.id });
-      if (game.phase === "playing") announceRoundStart(game);
       afterChange(game);
+      scheduleStart(game);
     } catch (err) {
       console.error("joinGame failed:", err);
       cb({ error: "Could not join the game." });
@@ -469,8 +554,16 @@ io.on("connection", (socket) => {
     if (!player || player.isBot) return cb({ error: "You are not part of this game." });
 
     const wasDisconnected = !player.connected;
+    clearGrace(player);
     attach(socket, game, player);
     cb({ success: true });
+    if (wasDisconnected && player.standIn) {
+      emitEvent(game, {
+        type: "player_back",
+        playerId: player.id,
+        message: `${player.name} is back and takes their seat from the next round.`,
+      });
+    }
     // Restore the normal turn timer if it was this player's (shortened) turn.
     const current = game.trick && game.trick.getCurrentPlayer();
     const choosing = game.phase === "exchange" && game.pendingExchanges().some((e) => e.to.id === player.id);
@@ -483,6 +576,7 @@ io.on("connection", (socket) => {
     cb = reply(cb);
     const s = seat(socket);
     if (!s) return cb({ error: "You are not in a game." });
+    if (s.player.standIn) return cb({ error: STAND_IN_ERROR });
     const result = GameController.play(s.game, s.player, cards);
     if (!result.success) return cb({ error: result.error });
     cb({ success: true });
@@ -494,6 +588,7 @@ io.on("connection", (socket) => {
     cb = reply(cb);
     const s = seat(socket);
     if (!s) return cb({ error: "You are not in a game." });
+    if (s.player.standIn) return cb({ error: STAND_IN_ERROR });
     if (s.game.phase !== "exchange") return cb({ error: "There is no card exchange right now." });
     const result = s.game.chooseExchangeCards(s.player, cards);
     if (!result.success) return cb({ error: result.error });
@@ -506,6 +601,7 @@ io.on("connection", (socket) => {
     cb = reply(cb);
     const s = seat(socket);
     if (!s) return cb({ error: "You are not in a game." });
+    if (s.player.standIn) return cb({ error: STAND_IN_ERROR });
     const result = GameController.pass(s.game, s.player);
     if (!result.success) return cb({ error: result.error });
     cb({ success: true });
@@ -526,6 +622,20 @@ io.on("connection", (socket) => {
     cb({ success: true });
   });
 
+  // The Leave button. Before the game starts it frees the seat; after, a bot
+  // takes over (and leaving a round or a match in progress counts against you).
+  socket.on("leaveGame", (_payload, cb) => {
+    cb = reply(cb);
+    const s = seat(socket);
+    if (!s) return cb({ success: true });
+    socket.leave(s.game.code);
+    socket.data = { user: socket.data.user };
+    s.player.connected = false;
+    s.player.socketId = null;
+    leave(s.game, s.player, "left");
+    cb({ success: true });
+  });
+
   socket.on("playAgain", (_payload, cb) => {
     cb = reply(cb);
     const s = seat(socket);
@@ -542,6 +652,7 @@ io.on("connection", (socket) => {
     if (!s || s.player.socketId !== socket.id) return;
     s.player.connected = false;
     s.player.socketId = null;
+    startGrace(s.game, s.player);
     checkAbandoned(s.game);
     // If it's their turn, shorten the timer so the table isn't stuck.
     const current = s.game.trick && s.game.trick.getCurrentPlayer();

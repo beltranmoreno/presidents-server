@@ -152,8 +152,9 @@ don't need the game code.
 | Event | Payload | Ack |
 |---|---|---|
 | `createGame` | `{ name, numPlayers, numBots, botDifficulty, options }` | `{ gameCode, playerId }` |
-| `joinGame` | `{ name, gameCode }` | `{ gameCode, playerId }` |
+| `joinGame` | `{ name, gameCode }` (an account that left a started game gets its seat back) | `{ gameCode, playerId }` |
 | `rejoinGame` | `{ gameCode, playerId }` | `{ success }` |
+| `leaveGame` | `{}` (frees the seat before the game starts; after, a bot takes it, see RULES.md) | `{ success }` |
 | `playCard` | `{ cards: [{ rank, suit }] }` | `{ success }` |
 | `passTurn` | `{}` | `{ success }` |
 | `exchangeCards` | `{ cards: [{ rank, suit }] }` (President / VP during `exchange`) | `{ success }` |
@@ -168,12 +169,14 @@ don't need the game code.
 - `gameState`: sent to each player separately. Only the receiving player's hand is included
   (`myHand`); other players show `cardCount`. Key fields: `phase` (`waiting`, `exchange`, `playing`, `round_over`), `pendingExchange` (`{ count, to }` when the viewer must choose cards to give back),
   `currentPlayerId`, `isLeading`, `cardsToPlay`, `lastPlayedCards`, `lastPlayedBy`, `players[]`
-  (with `passed`, `finished`, `connected`, `previousTitle`, and for players with an account `level`, `cardBack`, `frame`,
-  `lastWeekRank`), `finishedPlayers`, `exchanges`, `leaderboard`, `playAgainVotes`, `turnDeadline` (ms timestamp), `options`,
-  and `match` (`null` when endless, else `{ type, target, number, over, winnerId, standings: [{ id, name, points, presidents, rounds, rank }] }`).
+  (with `passed`, `finished`, `connected`, `previousTitle`, `standIn` (a bot plays for them), `graceLeft` (ms before a
+  dropped player's seat goes to a bot), and for players with an account `level`, `cardBack`, `frame`, `lastWeekRank`,
+  `completion` (`{ rate, games, left }` after 5 games)), `startsIn` (ms until a full table is dealt in), `finishedPlayers`, `exchanges`, `leaderboard`, `playAgainVotes`, `turnDeadline` (ms timestamp), `options`,
+  and `match` (`null` when endless, else `{ type, target, number, over, winnerId, standings: [{ id, name, points, presidents, rounds, rank, forfeited }] }`).
 - `gameEvent`: `{ type, message, playerId?, cards? }` where `type` is one of `round_start`, `exchange_start`, `skip`, `clear`
   (with the `cards` that cleared the pile), `trick`, `finish`, `timeout`, `round_end`, `match_end` (instead of `round_end`
-  when the round decided a match) or `level_up` (a player at the table reached a new level).
+  when the round decided a match), `level_up` (a player at the table reached a new level), `player_left` (a bot took a
+  seat) or `player_back`.
 - `emote`: `{ playerId, id }`, someone at the table sent an emote.
 - `gameInvite`: `{ from, gameCode, seatsLeft }`, a friend invited you.
 - `friendRequest`: `{ from }`, someone sent you a friend request.

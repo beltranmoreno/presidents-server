@@ -53,8 +53,13 @@ async function recordRound(pool, game) {
     const awards = [];
     for (const { f, p } of seats) {
       const userId = p && p.userId && history[p.userId] ? p.userId : null; // null if deleted meanwhile
+      // Left in the middle of this round: a bot finished it for them. It counts as
+      // Scum (which also ends a President streak) and earns nothing.
+      const left = !!(p && p.leftRound === game.round);
       let earned = { xp: 0, breakdown: null };
-      if (userId) {
+      if (left) {
+        earned = { xp: 0, breakdown: [{ label: "Left mid-round", xp: 0 }] };
+      } else if (userId) {
         const h = history[userId];
         const leadingPresidents = h.recent.findIndex((t) => t !== "President");
         earned = roundXp({
@@ -65,6 +70,7 @@ async function recordRound(pool, game) {
           firstOfDay: !h.played_today,
           withFriend: withFriend.has(userId),
           matchWonAfter: match && match.winnerId === f.id ? match.rounds : 0,
+          matchFinished: !!match && !game.hasForfeited(f.id),
         });
         awards.push({
           playerId: f.id,
@@ -77,8 +83,8 @@ async function recordRound(pool, game) {
       }
       await client.query(
         `INSERT INTO round_result
-           (game_id, round, user_id, player_name, is_bot, bot_level, position, title, points, xp, xp_detail)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+           (game_id, round, user_id, player_name, is_bot, bot_level, position, title, points, xp, xp_detail, left_game)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
         [
           game.dbId,
           game.round,
@@ -87,12 +93,18 @@ async function recordRound(pool, game) {
           !!(p && p.isBot),
           p && p.isBot ? p.difficulty : null,
           f.position,
-          f.title,
-          TITLE_POINTS[f.title] || 0,
+          left ? "Scum" : f.title,
+          left ? 0 : TITLE_POINTS[f.title] || 0,
           earned.xp,
           earned.breakdown && JSON.stringify(earned.breakdown),
+          left,
         ]
       );
+    }
+    // Players who left this game (now or earlier, before it had a record).
+    for (const p of game.players) {
+      if (p.leaveUnrecorded && p.userId && history[p.userId]) await insertLeave(client, game.dbId, p.userId);
+      if (p.leaveUnrecorded) p.leaveUnrecorded = false;
     }
     if (match) {
       const winner = game.getPlayer(match.winnerId);
@@ -107,6 +119,42 @@ async function recordRound(pool, game) {
   } finally {
     client.release();
   }
+}
+
+const insertLeave = (db, gameId, userId) =>
+  db.query("INSERT INTO game_leave (game_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", [gameId, userId]);
+
+// A player left a game that already has a record (otherwise recordRound writes
+// it with the round they left).
+async function recordLeave(pool, game, player) {
+  if (!game.dbId || !player.userId || !player.leaveUnrecorded) return;
+  player.leaveUnrecorded = false;
+  await insertLeave(pool, game.dbId, player.userId);
+}
+
+// Shown once a player has this many games, so one early leave doesn't brand them.
+const COMPLETION_MIN_GAMES = 5;
+
+// Share of games each user stayed in to the end:
+// { [userId]: { rate: 0–100, games, left } | null (too few games) }.
+async function completionFor(pool, userIds) {
+  const ids = [...new Set(userIds)].filter(Boolean);
+  const out = Object.fromEntries(ids.map((id) => [id, null]));
+  if (!ids.length) return out;
+  const { rows } = await pool.query(
+    `SELECT g.user_id,
+            g.games,
+            (SELECT count(*)::int FROM game_leave l WHERE l.user_id = g.user_id) AS left
+       FROM (SELECT user_id, count(DISTINCT game_id)::int AS games
+               FROM round_result WHERE user_id = ANY($1) GROUP BY user_id) g`,
+    [ids]
+  );
+  for (const r of rows) {
+    if (r.games < COMPLETION_MIN_GAMES) continue;
+    const left = Math.min(r.left, r.games);
+    out[r.user_id] = { rate: Math.round(((r.games - left) / r.games) * 100), games: r.games, left };
+  }
+  return out;
 }
 
 // Lifetime level info for each user id.
@@ -216,6 +264,8 @@ async function statsFor(pool, userIds) {
     [ids]
   );
   for (const r of matches.rows) out[r.id].matchesWon = r.won;
+  const completion = await completionFor(pool, ids);
+  for (const id of ids) out[id].completion = completion[id];
 
   for (const s of Object.values(out)) {
     const first = s.recent[0];
@@ -239,6 +289,7 @@ function emptyStats() {
     recent: [],
     streak: null,
     matchesWon: 0,
+    completion: null, // { rate, games, left } after a few games
   };
 }
 
@@ -246,6 +297,13 @@ function emptyStats() {
 async function moveStats(pool, fromUserId, toUserId) {
   await pool.query("UPDATE round_result SET user_id = $2 WHERE user_id = $1", [fromUserId, toUserId]);
   await pool.query("UPDATE game_record SET winner_user_id = $2 WHERE winner_user_id = $1", [fromUserId, toUserId]);
+  await pool.query(
+    `INSERT INTO game_leave (game_id, user_id, created_at)
+     SELECT game_id, $2, created_at FROM game_leave WHERE user_id = $1
+     ON CONFLICT DO NOTHING`,
+    [fromUserId, toUserId]
+  );
+  await pool.query("DELETE FROM game_leave WHERE user_id = $1", [fromUserId]);
   // Keep what the guest had equipped, unless the account already chose something.
   await pool.query(
     `INSERT INTO user_cosmetic (user_id, card_back, felt, frame)
@@ -255,4 +313,4 @@ async function moveStats(pool, fromUserId, toUserId) {
   );
 }
 
-module.exports = { recordRound, statsFor, progressFor, leaderboard, moveStats };
+module.exports = { recordRound, recordLeave, completionFor, statsFor, progressFor, leaderboard, moveStats };

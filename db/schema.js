@@ -36,6 +36,18 @@ CREATE INDEX IF NOT EXISTS round_result_created_idx ON round_result (created_at)
 CREATE INDEX IF NOT EXISTS round_result_user_idx ON round_result (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS round_result_game_idx ON round_result (game_id, round);
 
+-- Leaving mid-game: the round counts as Scum with no XP (round_result.left), and
+-- one game_leave row per game left (a round in progress, or a match not yet
+-- decided). Completion rate = games not left / games played.
+ALTER TABLE round_result ADD COLUMN IF NOT EXISTS left_game BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS game_leave (
+  game_id    BIGINT NOT NULL REFERENCES game_record(id) ON DELETE CASCADE,
+  user_id    TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (game_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS game_leave_user_idx ON game_leave (user_id);
+
 -- A friend request is a row with status 'pending'; accepting flips it to 'accepted'.
 CREATE TABLE IF NOT EXISTS friendship (
   requester_id TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,

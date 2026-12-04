@@ -277,8 +277,14 @@ test("controller: bots cannot fill every seat; duplicate names get a suffix", ()
   const r = controller.joinGame(game.code, "sam");
   assert.equal(r.player.name, "sam 2");
   controller.joinGame(game.code, "Kim");
-  assert.equal(game.phase, "playing");
+  // Full: the round is dealt after a short countdown, not straight away.
+  assert.equal(game.phase, "waiting");
+  assert.ok(game.stateFor(game.players[0].id).startsIn > 0);
   assert.equal(controller.joinGame(game.code, "Late").success, false);
+  assert.equal(controller.startIfReady(game), true);
+  assert.equal(game.phase, "playing");
+  assert.equal(game.stateFor(game.players[0].id).startsIn, null);
+  assert.equal(controller.startIfReady(game), false);
   controller.deleteGame(game.code);
 });
 
@@ -526,4 +532,101 @@ test("after the round ends, the final play and leftover cards stay visible", () 
     { id: "p1", cards: [{ rank: "King", suit: "Clubs" }, { rank: "Ace", suit: "Clubs" }] },
   ]);
   assert.equal(state.currentPlayerId, null);
+});
+
+// ---------- Leaving mid-game ----------
+
+test("leaving before the game starts frees the seat (and stops the countdown)", () => {
+  const { game } = controller.createGame({ numPlayers: 2, numBots: 0 });
+  const a = controller.joinGame(game.code, "Ana").player;
+  controller.joinGame(game.code, "Ben");
+  assert.ok(game.startsAt, "full: counting down");
+  const r = controller.leave(game, a);
+  assert.deepEqual(r, { removed: true });
+  assert.equal(game.players.length, 1);
+  assert.equal(game.startsAt, null);
+  assert.equal(controller.startIfReady(game), false);
+  controller.deleteGame(game.code);
+});
+
+test("leaving mid-round: a bot plays the seat, the round is marked, back from the next round", () => {
+  const game = botTable(2, { matchType: "endless" });
+  const h = Object.assign(new Player("h", "Human"), { connected: true });
+  game.players.push(h);
+  game.numPlayers = 3;
+  game.startRound();
+  const r = controller.leave(game, h);
+  assert.equal(r.midRound, true);
+  assert.equal(r.matchForfeit, false, "no match in endless games");
+  assert.equal(h.standIn, true);
+  assert.equal(h.leftRound, 1);
+  assert.ok(h.leaveUnrecorded);
+  assert.equal(game.stateFor("b0").players.find((p) => p.id === "h").standIn, true);
+  // The bot finishes the round for them (with real moves, not timeouts).
+  let steps = 0;
+  while (game.phase === "playing") {
+    const res = controller.actForCurrentPlayer(game);
+    assert.ok(res.success);
+    if (res.actor === h) assert.ok(res.standIn && !res.timedOut);
+    assert.ok(++steps < 2000);
+  }
+  assert.equal(controller.leave(game, h).already, true, "leaving twice changes nothing");
+  // Still away: the bot keeps the seat. Back: they take it at the next deal.
+  game.startRound();
+  assert.equal(h.standIn, true);
+  h.connected = true;
+  game.startRound();
+  assert.equal(h.standIn, false);
+});
+
+test("leaving between rounds of an endless game costs nothing", () => {
+  const game = botTable(2, { matchType: "endless" });
+  const h = Object.assign(new Player("h", "Human"), { connected: true });
+  game.players.push(h);
+  game.numPlayers = 3;
+  playRoundWithBots(game);
+  assert.equal(game.phase, "round_over");
+  const r = controller.leave(game, h);
+  assert.equal(r.midRound, false);
+  assert.equal(r.matchForfeit, false);
+  assert.ok(!h.leaveUnrecorded);
+  assert.equal(h.leftRound, null);
+});
+
+test("leaving a match forfeits it: listed last, can't win, even between rounds", () => {
+  const game = botTable(2, { matchType: "rounds", matchTarget: 2 });
+  const h = Object.assign(new Player("h", "Human"), { connected: true });
+  game.players.push(h);
+  game.numPlayers = 3;
+  playRoundWithBots(game);
+  // Give the human a commanding lead, then they leave between rounds.
+  game.leaderboard.h.results = ["President", "President", "President"];
+  const r = controller.leave(game, h);
+  assert.equal(r.matchForfeit, true);
+  assert.equal(r.midRound, false);
+  assert.ok(h.leaveUnrecorded, "a forfeited match counts as a game left");
+  const s = game.matchStandings();
+  assert.equal(s[s.length - 1].id, "h");
+  assert.equal(s[s.length - 1].forfeited, true);
+  playRoundWithBots(game);
+  assert.ok(game.matchResult);
+  assert.notEqual(game.matchResult.winnerId, "h");
+  // A rematch is a new match: the forfeit doesn't carry over.
+  h.connected = true;
+  game.startRematch();
+  assert.equal(game.hasForfeited("h"), false);
+});
+
+test("a President who leaves during the card exchange gives back their lowest cards", () => {
+  const game = botTable(2, { cardExchange: true, chooseExchangeCards: true });
+  const h = Object.assign(new Player("h", "Human"), { connected: true });
+  game.players.push(h);
+  game.numPlayers = 3;
+  playRoundWithBots(game);
+  game.previousTitles = { h: "President", b0: "Neutral", b1: "Scum" };
+  game.startRound();
+  assert.equal(game.phase, "exchange");
+  const r = controller.leave(game, h);
+  assert.equal(r.exchangeDone, true);
+  assert.equal(game.phase, "playing");
 });
