@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS round_result (
   points      INT NOT NULL,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- XP earned in the round and how (see models/xp.js). Added after launch, hence ALTER.
+ALTER TABLE round_result ADD COLUMN IF NOT EXISTS xp INT NOT NULL DEFAULT 0;
+ALTER TABLE round_result ADD COLUMN IF NOT EXISTS xp_detail JSONB;
+CREATE INDEX IF NOT EXISTS round_result_created_idx ON round_result (created_at);
 CREATE INDEX IF NOT EXISTS round_result_user_idx ON round_result (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS round_result_game_idx ON round_result (game_id, round);
 

@@ -7,7 +7,7 @@ const { toNodeHandler } = require("better-auth/node");
 const GameController = require("./controllers/gameController");
 const { getPool } = require("./db/pool");
 const { migrate } = require("./db/schema");
-const { recordRound } = require("./db/stats");
+const { recordRound, progressFor } = require("./db/stats");
 const friendsDb = require("./db/friends");
 const { authOptions, authFeatures, createAuth, userFromToken } = require("./auth");
 const { createApi } = require("./api");
@@ -48,6 +48,19 @@ const authConfig = pool ? authOptions({ pool, trustedOrigins: ALLOWED_ORIGINS })
 const auth = authConfig ? createAuth(authConfig) : null;
 const presence = new Presence();
 
+// After an account is deleted: unlink it from running games (so its seat keeps
+// playing, uncredited) and from open sockets, and drop it from presence.
+function forgetUser(userId) {
+  for (const game of GameController.games.values()) {
+    for (const p of game.players) if (p.userId === userId) p.userId = null;
+  }
+  for (const id of presence.socketsOf(userId)) {
+    const s = io.sockets.sockets.get(id);
+    if (s) s.data.user = null;
+    presence.remove(userId, id);
+  }
+}
+
 // Send an event to every open socket of a user.
 function notify(userId, event, payload) {
   for (const id of presence.socketsOf(userId)) io.to(id).emit(event, payload);
@@ -56,7 +69,7 @@ function notify(userId, event, payload) {
 if (auth) {
   // Better Auth parses its own bodies, so it's mounted before any JSON parser.
   app.all("/api/auth/*", toNodeHandler(auth));
-  app.use("/api", createApi({ pool, auth, presence, notify }));
+  app.use("/api", createApi({ pool, auth, presence, notify, onUserDeleted: forgetUser }));
 } else {
   app.use("/api", (_req, res) => res.status(503).json({ error: "Accounts are not enabled on this server." }));
 }
@@ -143,7 +156,23 @@ function afterChange(game, result) {
   broadcastState(game);
   if (result) eventsFor(game, result).forEach((e) => emitEvent(game, e));
   if (pool && result && result.action === "round_end") {
-    recordRound(pool, game).catch((err) => console.error(`[${game.code}] saving round failed:`, err));
+    recordRound(pool, game)
+      .then((awards) => {
+        // Tell each player what they earned (the results screen shows it, and levels up).
+        for (const a of awards) {
+          const p = game.getPlayer(a.playerId);
+          if (!p) continue;
+          p.level = a.after.level;
+          if (p.socketId) {
+            io.to(p.socketId).emit("xpAwarded", { xp: a.xp, breakdown: a.breakdown, before: a.before, after: a.after });
+          }
+          if (a.after.level > a.before.level) {
+            emitEvent(game, { type: "level_up", message: `${p.name} reached level ${a.after.level}! 🎉`, playerId: p.id });
+          }
+        }
+        if (awards.length) broadcastState(game);
+      })
+      .catch((err) => console.error(`[${game.code}] saving round failed:`, err));
   }
 }
 
@@ -273,6 +302,17 @@ function attach(socket, game, player) {
   player.connected = true;
   // Results of this seat count towards the signed-in user's stats.
   if (!player.userId && socket.data.user) player.userId = socket.data.user.id;
+  // Show the player's level at the table.
+  if (pool && player.userId && !player.level) {
+    const userId = player.userId;
+    progressFor(pool, [userId])
+      .then((p) => {
+        if (player.userId !== userId) return;
+        player.level = p[userId].level;
+        broadcastState(game);
+      })
+      .catch((err) => console.error("loading level failed:", err));
+  }
   socket.data = { user: socket.data.user, gameCode: game.code, playerId: player.id };
   socket.join(game.code);
   checkAbandoned(game);
@@ -314,6 +354,7 @@ io.on("connection", (socket) => {
     cb = reply(cb);
     try {
       const s = seat(socket);
+      const user = socket.data.user; // cleared if the account was deleted
       if (!user || user.isGuest) return cb({ error: "Create an account to invite friends." });
       if (!s) return cb({ error: "You are not in a game." });
       if (s.game.phase !== "waiting" || s.game.isFull) return cb({ error: "This game has no open seats." });

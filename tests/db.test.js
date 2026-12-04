@@ -81,6 +81,70 @@ test("a guest's rounds move to their new account", { skip }, async () => {
   assert.equal(s.g1.rounds, 0);
 });
 
+test("rounds award XP: stronger opponents, President streak, daily bonus, friends", { skip }, async () => {
+  await addUser("u4", "Dee");
+  await addUser("u5", "Eve");
+  await addUser("g2", null, { guest: true });
+  await db.friends.requestFriend(pool, "u4", "Eve");
+  await db.friends.acceptFriend(pool, "u5", "u4");
+
+  // A hard bot between them; the guest last.
+  const game = fakeGame([["p4", "u4", "President"], ["b9", null, "Vice President"], ["p5", "u5", "Vice Scum"], ["pg", "g2", "Scum"]]);
+  game.code = "XP0001";
+  const first = await db.stats.recordRound(pool, game);
+  const dee = first.find((a) => a.userId === "u4");
+  const eve = first.find((a) => a.userId === "u5");
+  // 10 round + 12 hard bot + 2×10 players + 15 President + 25 first today + 5 friend
+  assert.equal(dee.xp, 87);
+  assert.deepEqual(dee.before, { xp: 0, level: 1, into: 0, needed: 100 });
+  // 10 round + 10 beat the guest + 25 first today + 5 friend
+  assert.equal(eve.xp, 50);
+  assert.equal(first.length, 3); // no award for the bot
+
+  game.round = 2;
+  const second = await db.stats.recordRound(pool, game);
+  const dee2 = second.find((a) => a.userId === "u4");
+  assert.ok(dee2.breakdown.some((b) => b.label === "President 2 in a row" && b.xp === 5));
+  assert.ok(!dee2.breakdown.some((b) => b.label === "First round today"));
+  assert.equal(dee2.xp, 87 - 25 + 5);
+  assert.equal(dee2.before.level, 1);
+  assert.equal(dee2.after.level, 2); // 87 + 67 = 154 ≥ 100
+
+  const board = await db.stats.leaderboard(pool, { period: "all", me: "u5" });
+  assert.equal(board.entries[0].id, "u4");
+  assert.equal(board.entries[0].rank, 1);
+  assert.equal(board.entries[0].level, 2);
+  assert.ok(!board.entries.some((e) => e.id === "g2"), "guests stay off the leaderboard");
+  assert.equal(board.me.id, "u5");
+
+  const week = await db.stats.leaderboard(pool, { period: "week", onlyIds: ["u5", "u4"], me: "u5" });
+  assert.deepEqual(week.entries.map((e) => e.id), ["u4", "u5"]);
+
+  const progress = await db.stats.progressFor(pool, ["u4"]);
+  assert.equal(progress.u4.xp, 154);
+});
+
+test("Vice President and Neutral seats earn their placement XP", { skip }, async () => {
+  const game = fakeGame([["b1", null, "President"], ["p2", "u2", "Vice President"], ["p3", "u3", "Neutral"], ["p1", "u1", "Scum"]]);
+  game.code = "XP0003";
+  const awards = await db.stats.recordRound(pool, game);
+  const by = Object.fromEntries(awards.map((a) => [a.userId, a.breakdown]));
+  assert.ok(by.u2.some((b) => b.label === "Vice President" && b.xp === 8));
+  assert.ok(by.u3.some((b) => b.label === "Neutral" && b.xp === 4));
+  assert.ok(!by.u1.some((b) => b.label === "Scum"));
+});
+
+test("no XP for an account deleted mid-game", { skip }, async () => {
+  await addUser("u6", "Fay");
+  const game = fakeGame([["p6", "u6", "President"], ["p7", "u1", "Scum"]]);
+  game.code = "XP0002";
+  await pool.query(`DELETE FROM "user" WHERE id = 'u6'`);
+  const awards = await db.stats.recordRound(pool, game);
+  assert.deepEqual(awards.map((a) => a.userId), ["u1"]);
+  const { rows } = await pool.query(`SELECT user_id, xp FROM round_result r JOIN game_record g ON g.id = r.game_id WHERE g.code = 'XP0002' ORDER BY position`);
+  assert.deepEqual(rows, [{ user_id: null, xp: 0 }, { user_id: "u1", xp: 10 }]);
+});
+
 test("friend requests: send, accept, list, remove", { skip }, async () => {
   const sent = await db.friends.requestFriend(pool, "u1", "BEN");
   assert.equal(sent.ok, true);

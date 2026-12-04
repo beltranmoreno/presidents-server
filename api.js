@@ -3,11 +3,11 @@
 // (bearer token); friends need a real account, not a guest.
 const express = require("express");
 const { fromNodeHeaders } = require("better-auth/node");
-const { publicUser, guestFromToken, deleteUser } = require("./auth");
-const { statsFor, moveStats } = require("./db/stats");
+const { publicUser, guestFromToken, passwordAccount, deleteUser } = require("./auth");
+const { statsFor, progressFor, leaderboard: xpLeaderboard, moveStats } = require("./db/stats");
 const friends = require("./db/friends");
 
-function createApi({ pool, auth, presence, notify }) {
+function createApi({ pool, auth, presence, notify, onUserDeleted = () => {} }) {
   const router = express.Router();
   router.use(express.json());
 
@@ -23,12 +23,15 @@ function createApi({ pool, auth, presence, notify }) {
     }
   });
 
-  // Friends need a real account with a username (Google accounts pick one after signing in).
+  // Friends need a real account with a username and the terms accepted (Google
+  // accounts do both on the profile page after signing in).
   const needAccount = (req, res, next) =>
     req.user.isGuest
       ? res.status(403).json({ error: "Create an account to add friends." })
       : !req.user.username
       ? res.status(403).json({ error: "Choose a username to add friends." })
+      : !req.user.termsAccepted
+      ? res.status(403).json({ error: "Accept the Terms and Privacy Policy to add friends." })
       : next();
 
   const wrap = (fn) => (req, res, next) => fn(req, res).catch(next);
@@ -48,11 +51,65 @@ function createApi({ pool, auth, presence, notify }) {
     })
   );
 
+  // Accounts that didn't sign up with the form (Google) accept the terms here.
+  router.post(
+    "/accept-terms",
+    wrap(async (req, res) => {
+      if (req.user.isGuest) return res.status(400).json({ error: "Create an account first." });
+      await pool.query(`UPDATE "user" SET "termsAcceptedAt" = now() WHERE id = $1 AND "termsAcceptedAt" IS NULL`, [req.user.id]);
+      res.json({ ok: true });
+    })
+  );
+
+  // Delete the signed-in account and everything linked to it: rounds, friendships,
+  // sessions and sign-in methods. Confirmed with the password, or for accounts
+  // without one (Google), by typing the username.
+  router.post(
+    "/delete-account",
+    wrap(async (req, res) => {
+      const me = req.user;
+      if (me.isGuest) return res.status(400).json({ error: "Guest accounts can't be deleted." });
+      const { password, confirm } = req.body || {};
+      const account = await passwordAccount(auth, me.id);
+      if (account.hasPassword) {
+        if (typeof password !== "string" || !(await account.verify(password))) {
+          return res.status(403).json({ error: "That password isn't right." });
+        }
+      } else {
+        const expected = (me.username || me.name || "").toLowerCase();
+        if (typeof confirm !== "string" || confirm.trim().replace(/^@/, "").toLowerCase() !== expected) {
+          return res.status(400).json({ error: "Type your username exactly to confirm." });
+        }
+      }
+
+      const friendList = await friends.friendIds(pool, me.id);
+      await pool.query("DELETE FROM round_result WHERE user_id = $1", [me.id]);
+      await deleteUser(auth, me.id); // friendships go with it (ON DELETE CASCADE)
+      onUserDeleted(me.id);
+      for (const id of friendList) notify(id, "friendsChanged", {});
+      res.json({ deleted: true });
+    })
+  );
+
+  // XP leaderboards: ?period=all|week&scope=global|friends. Guests can look too.
+  router.get(
+    "/leaderboard",
+    wrap(async (req, res) => {
+      const period = req.query.period === "week" ? "week" : "all";
+      const scope = req.query.scope === "friends" ? "friends" : "global";
+      const onlyIds = scope === "friends" ? [req.user.id, ...(await friends.friendIds(pool, req.user.id))] : null;
+      const board = await xpLeaderboard(pool, { period, onlyIds, me: req.user.id });
+      res.json({ period, scope, ...board });
+    })
+  );
+
   router.get(
     "/me",
     wrap(async (req, res) => {
       const stats = await statsFor(pool, [req.user.id]);
-      res.json({ user: req.user, stats: stats[req.user.id] });
+      const { hasPassword } = req.user.isGuest ? { hasPassword: false } : await passwordAccount(auth, req.user.id);
+      const progress = await progressFor(pool, [req.user.id]);
+      res.json({ user: { ...req.user, hasPassword }, stats: stats[req.user.id], progress: progress[req.user.id] });
     })
   );
 
@@ -77,8 +134,14 @@ function createApi({ pool, auth, presence, notify }) {
     needAccount,
     wrap(async (req, res) => {
       const list = await friends.listFriends(pool, req.user.id);
-      const stats = await statsFor(pool, [req.user.id, ...list.friends.map((f) => f.id)]);
-      const withStats = list.friends.map((f) => ({ ...f, online: presence.isOnline(f.id), stats: stats[f.id] }));
+      const ids = [req.user.id, ...list.friends.map((f) => f.id)];
+      const [stats, progress] = await Promise.all([statsFor(pool, ids), progressFor(pool, ids)]);
+      const withStats = list.friends.map((f) => ({
+        ...f,
+        online: presence.isOnline(f.id),
+        stats: stats[f.id],
+        level: progress[f.id].level,
+      }));
       const leaderboard = [{ ...req.user, me: true, stats: stats[req.user.id] }, ...withStats]
         .filter((p) => p.stats.rounds > 0)
         .sort((a, b) => b.stats.avgPoints - a.stats.avgPoints || b.stats.rounds - a.stats.rounds)

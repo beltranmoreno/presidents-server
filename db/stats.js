@@ -1,11 +1,17 @@
 // db/stats.js
 // Writing finished rounds and reading them back as per-player stats.
 const { TITLE_POINTS } = require("../models/rules");
+const { roundXp, levelInfo } = require("../models/xp");
 
-// Save one finished round. The game row is created the first time a round of
-// that game finishes, and its id kept on the game.
+// Save one finished round with the XP each player earned. The game row is created
+// the first time a round of that game finishes, and its id kept on the game.
+// Returns one award per player with an account:
+//   { playerId, userId, xp, breakdown, before: levelInfo, after: levelInfo }
 async function recordRound(pool, game) {
-  if (!game.finishedPlayers.length) return;
+  if (!game.finishedPlayers.length) return [];
+  const seats = game.finishedPlayers.map((f) => ({ f, p: game.getPlayer(f.id) }));
+  const userIds = [...new Set(seats.map((s) => s.p && s.p.userId).filter(Boolean))];
+
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -16,32 +22,145 @@ async function recordRound(pool, game) {
       );
       game.dbId = rows[0].id;
     }
-    for (const f of game.finishedPlayers) {
-      const p = game.getPlayer(f.id);
+
+    // Per account still in the database: XP so far, whether they've played today,
+    // and their latest titles (for the President streak).
+    const history = {};
+    if (userIds.length) {
+      const { rows } = await client.query(
+        `SELECT u.id,
+                (SELECT coalesce(sum(xp), 0)::int FROM round_result WHERE user_id = u.id) AS xp,
+                EXISTS (SELECT 1 FROM round_result
+                         WHERE user_id = u.id AND created_at >= date_trunc('day', now())) AS played_today,
+                ARRAY(SELECT title FROM round_result
+                       WHERE user_id = u.id ORDER BY created_at DESC LIMIT 10) AS recent
+           FROM "user" u WHERE u.id = ANY($1)`,
+        [userIds]
+      );
+      for (const r of rows) history[r.id] = r;
+    }
+    const withFriend = new Set();
+    if (userIds.length > 1) {
+      const { rows } = await client.query(
+        `SELECT requester_id, addressee_id FROM friendship
+          WHERE status = 'accepted' AND requester_id = ANY($1) AND addressee_id = ANY($1)`,
+        [userIds]
+      );
+      for (const r of rows) withFriend.add(r.requester_id).add(r.addressee_id);
+    }
+
+    const awards = [];
+    for (const { f, p } of seats) {
+      const userId = p && p.userId && history[p.userId] ? p.userId : null; // null if deleted meanwhile
+      let earned = { xp: 0, breakdown: null };
+      if (userId) {
+        const h = history[userId];
+        const leadingPresidents = h.recent.findIndex((t) => t !== "President");
+        earned = roundXp({
+          position: f.position,
+          title: f.title,
+          below: seats.filter((o) => o.f.position > f.position).map((o) => o.p),
+          presidentStreak: f.position === 1 ? 1 + (leadingPresidents === -1 ? h.recent.length : leadingPresidents) : 0,
+          firstOfDay: !h.played_today,
+          withFriend: withFriend.has(userId),
+        });
+        awards.push({
+          playerId: f.id,
+          userId,
+          xp: earned.xp,
+          breakdown: earned.breakdown,
+          before: levelInfo(h.xp),
+          after: levelInfo(h.xp + earned.xp),
+        });
+      }
       await client.query(
         `INSERT INTO round_result
-           (game_id, round, user_id, player_name, is_bot, bot_level, position, title, points)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+           (game_id, round, user_id, player_name, is_bot, bot_level, position, title, points, xp, xp_detail)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
         [
           game.dbId,
           game.round,
-          (p && p.userId) || null,
+          userId,
           f.name,
           !!(p && p.isBot),
           p && p.isBot ? p.difficulty : null,
           f.position,
           f.title,
           TITLE_POINTS[f.title] || 0,
+          earned.xp,
+          earned.breakdown && JSON.stringify(earned.breakdown),
         ]
       );
     }
     await client.query("COMMIT");
+    return awards;
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release();
   }
+}
+
+// Lifetime level info for each user id.
+async function progressFor(pool, userIds) {
+  const ids = [...new Set(userIds)].filter(Boolean);
+  const out = Object.fromEntries(ids.map((id) => [id, levelInfo(0)]));
+  if (!ids.length) return out;
+  const { rows } = await pool.query(
+    `SELECT user_id, coalesce(sum(xp), 0)::int AS xp FROM round_result WHERE user_id = ANY($1) GROUP BY user_id`,
+    [ids]
+  );
+  for (const r of rows) out[r.user_id] = levelInfo(r.xp);
+  return out;
+}
+
+const PERIOD_START = {
+  all: null,
+  week: "date_trunc('week', now())", // Monday, 00:00 UTC
+};
+
+/*
+  XP leaderboard. Only real accounts with a username (no guests).
+    period: "all" | "week"; onlyIds: limit to these users (friends board); me: always include.
+  Returns { entries: [{ rank, id, username, xp, rounds, level }], me: entry | null }.
+  "level" is always the lifetime level, also on the weekly board.
+*/
+async function leaderboard(pool, { period = "all", onlyIds = null, me = null, limit = 50 }) {
+  const since = PERIOD_START[period] ?? null;
+  const { rows } = await pool.query(
+    `WITH totals AS (
+       SELECT r.user_id, sum(r.xp)::int AS xp, count(*)::int AS rounds
+         FROM round_result r
+         JOIN "user" u ON u.id = r.user_id
+        WHERE u."isAnonymous" IS NOT TRUE
+          AND u.username IS NOT NULL
+          ${since ? `AND r.created_at >= ${since}` : ""}
+          AND ($1::text[] IS NULL OR r.user_id = ANY($1))
+        GROUP BY r.user_id
+       HAVING sum(r.xp) > 0
+     ), ranked AS (
+       SELECT *, rank() OVER (ORDER BY xp DESC)::int AS rank FROM totals
+     )
+     SELECT ranked.*, coalesce(u."displayUsername", u.username) AS username
+       FROM ranked JOIN "user" u ON u.id = ranked.user_id
+      WHERE ranked.rank <= $2 OR ranked.user_id = $3
+      ORDER BY ranked.rank, username`,
+    [onlyIds, limit, me]
+  );
+  const levels = await progressFor(pool, rows.map((r) => r.user_id));
+  const entries = rows.map((r) => ({
+    rank: r.rank,
+    id: r.user_id,
+    username: r.username,
+    xp: r.xp,
+    rounds: r.rounds,
+    level: levels[r.user_id].level,
+  }));
+  return {
+    entries: entries.filter((e) => e.rank <= limit),
+    me: entries.find((e) => e.id === me) || null,
+  };
 }
 
 const TITLES = ["President", "Vice President", "Neutral", "Vice Scum", "Scum"];
@@ -113,4 +232,4 @@ async function moveStats(pool, fromUserId, toUserId) {
   await pool.query("UPDATE round_result SET user_id = $2 WHERE user_id = $1", [fromUserId, toUserId]);
 }
 
-module.exports = { recordRound, statsFor, moveStats };
+module.exports = { recordRound, statsFor, progressFor, leaderboard, moveStats };

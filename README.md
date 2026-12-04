@@ -16,6 +16,9 @@ Both scripts load `.env` if there is one (Node 22.12+). See [.env.example](./.en
 These need Postgres. Without `DATABASE_URL` the server still runs games, but `/api` returns 503
 and nobody gets stats.
 
+For local development, `docker compose up -d` starts one on port 5436 (see `docker-compose.yml`), and
+`.env` gets `DATABASE_URL=postgres://presidents:presidents-dev@localhost:5436/presidents`.
+
 - Every visitor gets a **guest** account automatically (Better Auth's anonymous plugin), so
   their rounds are recorded from the first game. Signing up (username, email, password) turns
   the guest into a real account; signing in to an existing account moves the guest's rounds into it.
@@ -24,6 +27,10 @@ and nobody gets stats.
   `POST /api/claim-guest` with its old guest token to move the guest's rounds. Google accounts
   start without a username and pick one on the profile page (friends need it). Signing in with
   Google to an email that already has a password account links the two.
+- **Terms**: email sign-up must send `acceptTerms: true` (otherwise 400); the server stores the time in
+  `user.termsAcceptedAt`. Google accounts accept on the profile page (`POST /api/accept-terms`).
+  Friend routes need a username and accepted terms. Usernames can be checked live with
+  `POST /api/auth/is-username-available`.
 - **Password reset**: `POST /api/auth/request-password-reset` emails a link (through Resend) that
   lands on the client's `/reset-password?token=…`. Resetting signs the account out everywhere.
 - Auth is token based, not cookies: the client stores the token from the `set-auth-token`
@@ -31,6 +38,25 @@ and nobody gets stats.
   in the Socket.IO handshake.
 - The tables are created on startup: Better Auth's own (`user`, `session`, `account`,
   `verification`) and ours (`game_record`, `round_result`, `friendship`). See `db/schema.js`.
+
+### XP, levels and leaderboards
+
+Every finished round earns XP for each player with an account (guests too; it moves with their
+rounds when they sign up). The rules live in `models/xp.js`:
+
+| | XP |
+|---|---|
+| Finish the round | 10 |
+| Each opponent who finished below you | Hard bot 12, player 10, Medium bot 6, Easy bot 3 |
+| Your title | President 15, Vice President 8, Neutral 4 |
+| President several rounds in a row | +5 per round after the first, up to +25 |
+| First round of the day (UTC) | 25 |
+| A friend at the table | 5 |
+
+Each level costs 50 XP more than the last (level 2 at 100 XP, 3 at 250, 4 at 450…). The XP and how it
+was earned are stored per round (`round_result.xp`, `xp_detail`), and the player gets an `xpAwarded`
+socket event. Leaderboards (all time, or this week from Monday 00:00 UTC; everyone or friends) only
+include real accounts with a username.
 
 ### Environment
 
@@ -78,7 +104,10 @@ sign-out). Ours need a session and answer JSON (`{ error }` on failure):
 
 | Route | |
 |---|---|
-| `GET /api/me` | `{ user, stats }` |
+| `GET /api/me` | `{ user, stats, progress }`, progress = `{ xp, level, into, needed }` |
+| `GET /api/leaderboard` | `?period=all\|week&scope=global\|friends` → `{ entries: [{ rank, id, username, xp, rounds, level }], me }` |
+| `POST /api/accept-terms` | Record that the signed-in account accepted the Terms and Privacy Policy (Google accounts do this after signing in). |
+| `POST /api/delete-account` | `{ password }`, or `{ confirm: username }` for accounts without a password: deletes the account, its rounds, friendships and sessions. |
 | `POST /api/claim-guest` | `{ guestToken }`: move that guest's rounds to the signed-in account and delete the guest. |
 | `GET /api/users/:username` | Another player's public profile and stats. |
 | `GET /api/friends` | `{ friends (with online, stats), incoming, outgoing, leaderboard }` |
@@ -115,14 +144,16 @@ don't need the game code.
 - `gameState`: sent to each player separately. Only the receiving player's hand is included
   (`myHand`); other players show `cardCount`. Key fields: `phase` (`waiting`, `exchange`, `playing`, `round_over`), `pendingExchange` (`{ count, to }` when the viewer must choose cards to give back),
   `currentPlayerId`, `isLeading`, `cardsToPlay`, `lastPlayedCards`, `lastPlayedBy`, `players[]`
-  (with `passed`, `finished`, `connected`, `previousTitle`), `finishedPlayers`, `exchanges`,
+  (with `passed`, `finished`, `connected`, `previousTitle`, `level` for players with an account), `finishedPlayers`, `exchanges`,
   `leaderboard`, `playAgainVotes`, `turnDeadline` (ms timestamp), `options`.
 - `gameEvent`: `{ type, message, playerId? }` where `type` is one of `round_start`, `exchange_start`, `skip`, `clear`,
-  `trick`, `finish`, `timeout` or `round_end`.
+  `trick`, `finish`, `timeout`, `round_end` or `level_up` (a player at the table reached a new level).
 - `gameInvite`: `{ from, gameCode, seatsLeft }`, a friend invited you.
 - `friendRequest`: `{ from }`, someone sent you a friend request.
 - `friendsChanged`: `{}`, your friends list changed (accepted, removed).
 - `presence`: `{ userId, online }`, sent to your friends when you come online or go offline.
+- `xpAwarded`: `{ xp, breakdown: [{ label, xp }], before, after }` after each round you finish
+  (`before`/`after` are `{ xp, level, into, needed }`).
 
 ## Layout
 
@@ -135,5 +166,6 @@ don't need the game code.
 - `server.js`: sockets, turn timer, bot scheduling, cleanup of abandoned games.
 - `auth.js`: Better Auth setup (guest, username, bearer and Google popup plugins; password reset).
 - `email.js`: Resend client and the reset email.
+- `models/xp.js`: XP per round and the level curve.
 - `api.js`: the `/api` routes above. `presence.js`: who's online.
 - `db/`: connection pool, schema, stats and friends queries.
