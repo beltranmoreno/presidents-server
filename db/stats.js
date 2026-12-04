@@ -17,8 +17,8 @@ async function recordRound(pool, game) {
     await client.query("BEGIN");
     if (!game.dbId) {
       const { rows } = await client.query(
-        "INSERT INTO game_record (code, num_players, options) VALUES ($1, $2, $3) RETURNING id",
-        [game.code, game.players.length, JSON.stringify(game.options)]
+        "INSERT INTO game_record (code, num_players, options, match_type) VALUES ($1, $2, $3, $4) RETURNING id",
+        [game.code, game.players.length, JSON.stringify(game.options), game.options.matchType || "endless"]
       );
       game.dbId = rows[0].id;
     }
@@ -49,6 +49,7 @@ async function recordRound(pool, game) {
       for (const r of rows) withFriend.add(r.requester_id).add(r.addressee_id);
     }
 
+    const match = game.matchResult; // set when this round decided a match
     const awards = [];
     for (const { f, p } of seats) {
       const userId = p && p.userId && history[p.userId] ? p.userId : null; // null if deleted meanwhile
@@ -63,6 +64,7 @@ async function recordRound(pool, game) {
           presidentStreak: f.position === 1 ? 1 + (leadingPresidents === -1 ? h.recent.length : leadingPresidents) : 0,
           firstOfDay: !h.played_today,
           withFriend: withFriend.has(userId),
+          matchWonAfter: match && match.winnerId === f.id ? match.rounds : 0,
         });
         awards.push({
           playerId: f.id,
@@ -91,6 +93,11 @@ async function recordRound(pool, game) {
           earned.breakdown && JSON.stringify(earned.breakdown),
         ]
       );
+    }
+    if (match) {
+      const winner = game.getPlayer(match.winnerId);
+      const winnerUser = winner && winner.userId && history[winner.userId] ? winner.userId : null;
+      await client.query("UPDATE game_record SET winner_user_id = $2 WHERE id = $1", [game.dbId, winnerUser]);
     }
     await client.query("COMMIT");
     return awards;
@@ -203,6 +210,13 @@ async function statsFor(pool, userIds) {
   for (const r of recent.rows) {
     out[r.user_id].recent.push({ title: r.title, position: r.position, at: r.created_at });
   }
+  const matches = await pool.query(
+    `SELECT winner_user_id AS id, count(*)::int AS won FROM game_record
+      WHERE winner_user_id = ANY($1) GROUP BY winner_user_id`,
+    [ids]
+  );
+  for (const r of matches.rows) out[r.id].matchesWon = r.won;
+
   for (const s of Object.values(out)) {
     const first = s.recent[0];
     if (first) {
@@ -224,12 +238,21 @@ function emptyStats() {
     titles: Object.fromEntries(TITLES.map((t) => [t, 0])),
     recent: [],
     streak: null,
+    matchesWon: 0,
   };
 }
 
 // A guest who creates (or signs in to) a real account keeps their history.
 async function moveStats(pool, fromUserId, toUserId) {
   await pool.query("UPDATE round_result SET user_id = $2 WHERE user_id = $1", [fromUserId, toUserId]);
+  await pool.query("UPDATE game_record SET winner_user_id = $2 WHERE winner_user_id = $1", [fromUserId, toUserId]);
+  // Keep what the guest had equipped, unless the account already chose something.
+  await pool.query(
+    `INSERT INTO user_cosmetic (user_id, card_back, felt, frame)
+     SELECT $2, card_back, felt, frame FROM user_cosmetic WHERE user_id = $1
+     ON CONFLICT (user_id) DO NOTHING`,
+    [fromUserId, toUserId]
+  );
 }
 
 module.exports = { recordRound, statsFor, progressFor, leaderboard, moveStats };

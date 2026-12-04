@@ -41,15 +41,33 @@ const DEFAULT_OPTIONS = Object.freeze({
   chooseExchangeCards: false,
   // The 2 of Hearts, played alone, can be played on anything and clears the trick.
   twoOfHeartsClears: true,
+  // A player who plays their last card clears the pile; the next player still
+  // in the round leads.
+  goingOutClears: false,
+  // Match length: "endless" (play rounds until you leave), "rounds" (best total
+  // after matchTarget rounds) or "points" (first to matchTarget title points).
+  matchType: "endless",
+  matchTarget: 0,
   // Seconds per human turn before the server acts for them. 0 disables the timer.
   turnSeconds: 30,
 });
 
+// Allowed matchTarget range per match type.
+const MATCH_LIMITS = Object.freeze({ rounds: [2, 20], points: [3, 30] });
+
 function sanitizeOptions(input = {}) {
   const opts = { ...DEFAULT_OPTIONS };
   if (!input || typeof input !== "object") return opts;
-  for (const key of ["allowReentryAfterPass", "matchSkips", "cardExchange", "chooseExchangeCards", "twoOfHeartsClears"]) {
+  for (const key of ["allowReentryAfterPass", "matchSkips", "cardExchange", "chooseExchangeCards", "twoOfHeartsClears", "goingOutClears"]) {
     if (typeof input[key] === "boolean") opts[key] = input[key];
+  }
+  if (MATCH_LIMITS[input.matchType]) {
+    const [min, max] = MATCH_LIMITS[input.matchType];
+    const target = Math.round(Number(input.matchTarget));
+    if (Number.isFinite(target)) {
+      opts.matchType = input.matchType;
+      opts.matchTarget = Math.min(max, Math.max(min, target));
+    }
   }
   const secs = Number(input.turnSeconds);
   if (Number.isFinite(secs)) {

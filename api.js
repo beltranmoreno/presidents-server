@@ -6,8 +6,11 @@ const { fromNodeHeaders } = require("better-auth/node");
 const { publicUser, guestFromToken, passwordAccount, deleteUser } = require("./auth");
 const { statsFor, progressFor, leaderboard: xpLeaderboard, moveStats } = require("./db/stats");
 const friends = require("./db/friends");
+const { profilesFor, saveCosmetics } = require("./db/cosmetics");
+const { badgesFor, lastWeekWinners } = require("./db/weekly");
+const { validateChange } = require("./models/cosmetics");
 
-function createApi({ pool, auth, presence, notify, onUserDeleted = () => {} }) {
+function createApi({ pool, auth, presence, notify, onUserDeleted = () => {}, onProfileChanged = () => {} }) {
   const router = express.Router();
   router.use(express.json());
 
@@ -98,8 +101,15 @@ function createApi({ pool, auth, presence, notify, onUserDeleted = () => {} }) {
       const period = req.query.period === "week" ? "week" : "all";
       const scope = req.query.scope === "friends" ? "friends" : "global";
       const onlyIds = scope === "friends" ? [req.user.id, ...(await friends.friendIds(pool, req.user.id))] : null;
-      const board = await xpLeaderboard(pool, { period, onlyIds, me: req.user.id });
-      res.json({ period, scope, ...board });
+      const [board, lastWeek] = await Promise.all([
+        xpLeaderboard(pool, { period, onlyIds, me: req.user.id }),
+        lastWeekWinners(pool),
+      ]);
+      // Weekly medals next to each name.
+      const shown = [...board.entries, ...(board.me ? [board.me] : [])];
+      const badges = await badgesFor(pool, shown.map((e) => e.id));
+      const withBadges = (e) => e && { ...e, badges: badges[e.id] };
+      res.json({ period, scope, entries: board.entries.map(withBadges), me: withBadges(board.me), lastWeek });
     })
   );
 
@@ -108,8 +118,28 @@ function createApi({ pool, auth, presence, notify, onUserDeleted = () => {} }) {
     wrap(async (req, res) => {
       const stats = await statsFor(pool, [req.user.id]);
       const { hasPassword } = req.user.isGuest ? { hasPassword: false } : await passwordAccount(auth, req.user.id);
-      const progress = await progressFor(pool, [req.user.id]);
-      res.json({ user: { ...req.user, hasPassword }, stats: stats[req.user.id], progress: progress[req.user.id] });
+      const profile = (await profilesFor(pool, [req.user.id]))[req.user.id];
+      res.json({
+        user: { ...req.user, hasPassword },
+        stats: stats[req.user.id],
+        progress: profile.progress,
+        badges: profile.badges,
+        cosmetics: profile.cosmetics,
+      });
+    })
+  );
+
+  // Equip unlocked items: { cardBack?, felt?, frame? }. Guests too (they level up as well).
+  router.post(
+    "/cosmetics",
+    wrap(async (req, res) => {
+      const profile = (await profilesFor(pool, [req.user.id]))[req.user.id];
+      const check = validateChange(req.body, profile.ctx);
+      if (!check.ok) return res.status(400).json({ error: check.error });
+      await saveCosmetics(pool, req.user.id, check.value);
+      const cosmetics = { ...profile.cosmetics, ...check.value };
+      onProfileChanged(req.user.id);
+      res.json({ cosmetics });
     })
   );
 

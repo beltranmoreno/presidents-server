@@ -123,7 +123,8 @@ class GameController {
     return { success: true, ...result, actor: player, timedOut: !player.isBot };
   }
 
-  // Record a vote to play again; bots always agree. Returns true if the next round started.
+  // Record a vote to play again (or for a rematch once a match is over); bots
+  // always agree. Returns true if the next round started.
   votePlayAgain(game, player) {
     if (game.phase !== "round_over") return false;
     game.playAgainVotes.add(player.id);
@@ -131,6 +132,7 @@ class GameController {
       (p) => p.isBot || !p.connected || game.playAgainVotes.has(p.id)
     );
     if (ready) {
+      if (game.matchResult) game.startRematch();
       game.startRound();
       return true;
     }

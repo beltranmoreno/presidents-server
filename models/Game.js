@@ -7,6 +7,7 @@ const {
   isThreeOfClubs,
   sanitizeOptions,
   titleFor,
+  TITLE_POINTS,
 } = require("./rules");
 
 const cardJSON = (c) => ({ rank: c.rank, suit: c.suit });
@@ -26,6 +27,50 @@ class Game {
     this.leaderboard = {}; // { playerId: { name, results: [title] } }
     this.playAgainVotes = new Set();
     this.turnDeadline = null; // ms timestamp, set by the server's turn scheduler
+    this.matchNumber = 1; // goes up with every rematch
+    this.matchResult = null; // set when a match (rounds / points) ends
+  }
+
+  get isMatch() {
+    return this.options.matchType !== "endless";
+  }
+
+  // Players by title points this match, best first. Ties: more Presidents, then
+  // the better finish in the latest round.
+  matchStandings() {
+    const lastPos = Object.fromEntries(this.finishedPlayers.map((f) => [f.id, f.position]));
+    return Object.entries(this.leaderboard)
+      .map(([id, e]) => ({
+        id,
+        name: e.name,
+        points: e.results.reduce((n, t) => n + (TITLE_POINTS[t] || 0), 0),
+        presidents: e.results.filter((t) => t === "President").length,
+        rounds: e.results.length,
+        lastPosition: lastPos[id] || 99,
+      }))
+      .sort((a, b) => b.points - a.points || b.presidents - a.presidents || a.lastPosition - b.lastPosition)
+      .map((s, i) => ({ ...s, rank: i + 1 }));
+  }
+
+  // After a round: has the match been decided?
+  checkMatchEnd() {
+    const { matchType, matchTarget } = this.options;
+    if (matchType === "endless") return;
+    const standings = this.matchStandings();
+    const over =
+      matchType === "rounds" ? this.round >= matchTarget : standings.some((s) => s.points >= matchTarget);
+    if (!over || !standings.length) return;
+    this.matchResult = { winnerId: standings[0].id, winnerName: standings[0].name, rounds: this.round, standings };
+  }
+
+  // A new match at the same table: scores, titles and round count start over.
+  startRematch() {
+    this.matchNumber += 1;
+    this.matchResult = null;
+    this.leaderboard = {};
+    this.previousTitles = null;
+    this.round = 0;
+    this.dbId = null; // each match is its own game record
   }
 
   get isFull() {
@@ -199,6 +244,7 @@ class Game {
       }
       this.leaderboard[f.id].results.push(f.title);
     }
+    this.checkMatchEnd();
   }
 
   // State as seen by one player: only their own hand is included.
@@ -219,6 +265,16 @@ class Game {
       gameStarted: this.phase !== "waiting",
       round: this.round,
       options: this.options,
+      match: this.isMatch
+        ? {
+            type: this.options.matchType,
+            target: this.options.matchTarget,
+            number: this.matchNumber,
+            over: !!this.matchResult,
+            winnerId: this.matchResult ? this.matchResult.winnerId : null,
+            standings: this.matchResult ? this.matchResult.standings : this.matchStandings(),
+          }
+        : null,
       numPlayersConnected: this.players.length,
       numPlayersExpected: this.numPlayers,
       myPlayerId: viewer ? viewer.id : null,

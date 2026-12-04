@@ -39,8 +39,13 @@ test.before(async () => {
   const { authOptions } = require("../auth");
   const { migrate } = require("../db/schema");
   await migrate(pool, authOptions({ pool, trustedOrigins: [] }));
-  await pool.query(`TRUNCATE round_result, game_record, friendship, session, account, verification, "user" CASCADE`);
-  db = { stats: require("../db/stats"), friends: require("../db/friends") };
+  await pool.query(`TRUNCATE round_result, game_record, friendship, user_cosmetic, weekly_award, weekly_settled, session, account, verification, "user" CASCADE`);
+  db = {
+    stats: require("../db/stats"),
+    friends: require("../db/friends"),
+    weekly: require("../db/weekly"),
+    cosmetics: require("../db/cosmetics"),
+  };
   await addUser("u1", "Ana");
   await addUser("u2", "Ben");
   await addUser("u3", "Cy");
@@ -178,6 +183,68 @@ test("guests can't be added as friends", { skip }, async () => {
   await pool.query(`UPDATE "user" SET username = 'ghost' WHERE id = 'g1'`);
   const r = await db.friends.requestFriend(pool, "u1", "ghost");
   assert.equal(r.ok, false);
+});
+
+test("the round that ends a match pays the winner and records them", { skip }, async () => {
+  const game = fakeGame([["p1", "u1", "President"], ["p2", "u2", "Scum"]], 3);
+  game.matchResult = { winnerId: "p1", winnerName: "p1", rounds: 3, standings: [] };
+  const awards = await db.stats.recordRound(pool, game);
+  const won = awards.find((a) => a.userId === "u1").breakdown.find((b) => b.label === "Won the match");
+  assert.equal(won.xp, 24);
+  assert.ok(!awards.find((a) => a.userId === "u2").breakdown.some((b) => b.label === "Won the match"));
+  const { rows } = await pool.query("SELECT winner_user_id FROM game_record WHERE id = $1", [game.dbId]);
+  assert.equal(rows[0].winner_user_id, "u1");
+  const s = await db.stats.statsFor(pool, ["u1", "u2"]);
+  assert.equal(s.u1.matchesWon, 1);
+  assert.equal(s.u2.matchesWon, 0);
+});
+
+test("finished weeks award medals to their top 3, once", { skip }, async () => {
+  await addUser("w1", "Wes");
+  await addUser("w2", "Wil");
+  await addUser("w3", "Wyn");
+  await addUser("w4", "Wim");
+  await addUser("wg", null, { guest: true });
+  const game = await pool.query("INSERT INTO game_record (code, num_players, options) VALUES ('WEEK', 4, '{}') RETURNING id");
+  const lastWeek = "date_trunc('week', now()) - interval '7 days' + interval '1 day'";
+  const add = (userId, xp, when = lastWeek) =>
+    pool.query(
+      `INSERT INTO round_result (game_id, round, user_id, player_name, position, title, points, xp, created_at)
+       VALUES ($1, 1, $2, $2, 1, 'President', 2, $3, ${when})`,
+      [game.rows[0].id, userId, xp]
+    );
+  await add("w1", 500);
+  await add("w2", 400);
+  await add("w3", 300);
+  await add("w4", 200);
+  await add("wg", 9999); // guests aren't ranked
+  await add("w4", 9999, "now()"); // this week doesn't count yet
+
+  const settled = await db.weekly.settleWeeks(pool);
+  assert.ok(settled.length >= 1);
+  assert.deepEqual(await db.weekly.settleWeeks(pool), [], "settling twice awards nothing new");
+
+  const b = await db.weekly.badgesFor(pool, ["w1", "w2", "w3", "w4", "wg"]);
+  assert.deepEqual([b.w1.gold, b.w2.silver, b.w3.bronze], [1, 1, 1]);
+  assert.equal(b.w1.lastWeekRank, 1);
+  assert.equal(b.w3.best, 3);
+  assert.equal(b.w4.best, null);
+  assert.equal(b.wg.best, null);
+
+  const podium = await db.weekly.lastWeekWinners(pool);
+  assert.deepEqual(podium.map((p) => p.username), ["Wes", "Wil", "Wyn"]);
+});
+
+test("cosmetics: saved choices, unlocked by level or weekly medals", { skip }, async () => {
+  // w1 won last week (see above) but has only 500 XP (level 4).
+  await db.cosmetics.saveCosmetics(pool, "w1", { frame: "champion", cardBack: "obsidian" });
+  const p = (await db.cosmetics.profilesFor(pool, ["w1"])).w1;
+  assert.equal(p.level, 4);
+  assert.equal(p.cosmetics.frame, "champion", "a weekly win unlocks the champion frame");
+  assert.equal(p.cosmetics.cardBack, "classic", "level 25 back isn't unlocked at level 4");
+  await db.cosmetics.saveCosmetics(pool, "w1", { felt: "navy" });
+  const again = (await db.cosmetics.profilesFor(pool, ["w1"])).w1;
+  assert.equal(again.cosmetics.frame, "champion", "a partial change keeps the rest");
 });
 
 test("presence tracks users across several sockets", () => {

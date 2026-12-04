@@ -188,8 +188,11 @@ class Trick {
       if (this.active.size <= 1) return this.endRound(result);
     }
 
-    if (check.clears) {
+    // House rule: going out clears the pile, and the next player still in leads.
+    const outClears = !check.clears && this.options.goingOutClears && player.hand.length === 0;
+    if (check.clears || outClears) {
       const { winner } = this.endTrick();
+      result.outCleared = outClears;
       result.trickWinner = winner;
       return result;
     }

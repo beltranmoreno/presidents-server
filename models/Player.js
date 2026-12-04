@@ -41,6 +41,9 @@ class Player {
       connected: this.isBot ? true : this.connected,
       cardCount: this.hand.length,
       level: this.level || null, // accounts only; loaded when they sit down
+      cardBack: (this.cosmetics && this.cosmetics.cardBack) || null,
+      frame: (this.cosmetics && this.cosmetics.frame) || null,
+      lastWeekRank: this.lastWeekRank || null, // 1–3 if they made last week's podium
     };
   }
 }

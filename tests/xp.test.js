@@ -59,3 +59,12 @@ test("the streak bonus is capped", () => {
   const r = roundXp({ position: 1, below: [], presidentStreak: 20 });
   assert.equal(r.breakdown.at(-1).xp, 25);
 });
+
+test("winning a match pays per round played, capped", () => {
+  const base = { position: 1, title: "President", below: [] };
+  const won5 = roundXp({ ...base, matchWonAfter: 5 });
+  assert.deepEqual(won5.breakdown.find((b) => b.label === "Won the match"), { label: "Won the match", xp: 40 });
+  const won20 = roundXp({ ...base, matchWonAfter: 20 });
+  assert.equal(won20.breakdown.find((b) => b.label === "Won the match").xp, 100);
+  assert.ok(!roundXp(base).breakdown.some((b) => b.label === "Won the match"));
+});

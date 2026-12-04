@@ -52,11 +52,33 @@ rounds when they sign up). The rules live in `models/xp.js`:
 | President several rounds in a row | +5 per round after the first, up to +25 |
 | First round of the day (UTC) | 25 |
 | A friend at the table | 5 |
+| Win a match (rounds / points games) | 8 per round of the match, up to 100 |
 
 Each level costs 50 XP more than the last (level 2 at 100 XP, 3 at 250, 4 at 450…). The XP and how it
 was earned are stored per round (`round_result.xp`, `xp_detail`), and the player gets an `xpAwarded`
 socket event. Leaderboards (all time, or this week from Monday 00:00 UTC; everyone or friends) only
 include real accounts with a username.
+
+### Weekly medals and unlocks
+
+When a week ends, its top 3 by XP each get a medal (`weekly_award`). `db/weekly.js` settles finished
+weeks on start and every hour; each week is settled once (`weekly_settled`). Last week's podium shows
+a medal next to their seat at the table.
+
+Levels and medals unlock cosmetics (`models/cosmetics.js`): card backs (shown to everyone on your
+card-count badge), table felts (only you see yours), avatar frames (shown to everyone) and emotes
+(sent at the table). Items with `weekly: 1` need a weekly win, `weekly: 3` a weekly podium. What a
+player has equipped is in `user_cosmetic`; anything no longer unlocked falls back to the default.
+
+### Matches
+
+`options.matchType` is `endless` (default), `rounds` (`matchTarget` rounds, 2–20; most title points
+wins) or `points` (first to `matchTarget` title points, 3–30). Title points: President +2, Vice
+President +1, Neutral 0, Vice Scum −1, Scum −2; ties go to more Presidents, then the better finish
+in the last round. When the round that decides it ends, `gameState.match.over` is true, a
+`match_end` event names the winner, and the winner's XP includes "Won the match". `playAgain`
+then starts a rematch: scores, titles and the round count start over, and it is saved as a new
+game record (`game_record.winner_user_id` holds the winner).
 
 ### Environment
 
@@ -104,8 +126,9 @@ sign-out). Ours need a session and answer JSON (`{ error }` on failure):
 
 | Route | |
 |---|---|
-| `GET /api/me` | `{ user, stats, progress }`, progress = `{ xp, level, into, needed }` |
-| `GET /api/leaderboard` | `?period=all\|week&scope=global\|friends` → `{ entries: [{ rank, id, username, xp, rounds, level }], me }` |
+| `GET /api/me` | `{ user, stats, progress, badges, cosmetics }`, progress = `{ xp, level, into, needed }`, badges = `{ gold, silver, bronze, best, lastWeekRank }`, cosmetics = `{ cardBack, felt, frame }`. `stats.matchesWon` counts match wins. |
+| `POST /api/cosmetics` | `{ cardBack?, felt?, frame? }`: equip unlocked items → `{ cosmetics }`. |
+| `GET /api/leaderboard` | `?period=all\|week&scope=global\|friends` → `{ entries: [{ rank, id, username, xp, rounds, level, badges }], me, lastWeek: [{ rank, id, username, xp }] }` |
 | `POST /api/accept-terms` | Record that the signed-in account accepted the Terms and Privacy Policy (Google accounts do this after signing in). |
 | `POST /api/delete-account` | `{ password }`, or `{ confirm: username }` for accounts without a password: deletes the account, its rounds, friendships and sessions. |
 | `POST /api/claim-guest` | `{ guestToken }`: move that guest's rounds to the signed-in account and delete the guest. |
@@ -136,6 +159,7 @@ don't need the game code.
 | `exchangeCards` | `{ cards: [{ rank, suit }] }` (President / VP during `exchange`) | `{ success }` |
 | `playAgain` | `{}` | `{ success }` |
 | `inviteFriend` | `{ userId }` (signed-in host of a waiting game; the friend must be online) | `{ success }` |
+| `emote` | `{ id }` (an emote the player has unlocked; one every 1.5 s) | `{ success }` |
 
 `options` are the house rules; see RULES.md.
 
@@ -144,10 +168,13 @@ don't need the game code.
 - `gameState`: sent to each player separately. Only the receiving player's hand is included
   (`myHand`); other players show `cardCount`. Key fields: `phase` (`waiting`, `exchange`, `playing`, `round_over`), `pendingExchange` (`{ count, to }` when the viewer must choose cards to give back),
   `currentPlayerId`, `isLeading`, `cardsToPlay`, `lastPlayedCards`, `lastPlayedBy`, `players[]`
-  (with `passed`, `finished`, `connected`, `previousTitle`, `level` for players with an account), `finishedPlayers`, `exchanges`,
-  `leaderboard`, `playAgainVotes`, `turnDeadline` (ms timestamp), `options`.
-- `gameEvent`: `{ type, message, playerId? }` where `type` is one of `round_start`, `exchange_start`, `skip`, `clear`,
-  `trick`, `finish`, `timeout`, `round_end` or `level_up` (a player at the table reached a new level).
+  (with `passed`, `finished`, `connected`, `previousTitle`, and for players with an account `level`, `cardBack`, `frame`,
+  `lastWeekRank`), `finishedPlayers`, `exchanges`, `leaderboard`, `playAgainVotes`, `turnDeadline` (ms timestamp), `options`,
+  and `match` (`null` when endless, else `{ type, target, number, over, winnerId, standings: [{ id, name, points, presidents, rounds, rank }] }`).
+- `gameEvent`: `{ type, message, playerId?, cards? }` where `type` is one of `round_start`, `exchange_start`, `skip`, `clear`
+  (with the `cards` that cleared the pile), `trick`, `finish`, `timeout`, `round_end`, `match_end` (instead of `round_end`
+  when the round decided a match) or `level_up` (a player at the table reached a new level).
+- `emote`: `{ playerId, id }`, someone at the table sent an emote.
 - `gameInvite`: `{ from, gameCode, seatsLeft }`, a friend invited you.
 - `friendRequest`: `{ from }`, someone sent you a friend request.
 - `friendsChanged`: `{}`, your friends list changed (accepted, removed).
@@ -167,5 +194,6 @@ don't need the game code.
 - `auth.js`: Better Auth setup (guest, username, bearer and Google popup plugins; password reset).
 - `email.js`: Resend client and the reset email.
 - `models/xp.js`: XP per round and the level curve.
+- `models/cosmetics.js`: unlockable card backs, felts, frames and emotes.
 - `api.js`: the `/api` routes above. `presence.js`: who's online.
-- `db/`: connection pool, schema, stats and friends queries.
+- `db/`: connection pool, schema, stats, friends, cosmetics and weekly-medal queries.
